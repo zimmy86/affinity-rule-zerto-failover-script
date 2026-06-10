@@ -1,0 +1,7 @@
+# Zerto script log output
+affinity_rule_post_script_log.txt
+*.log
+
+# Local credential override (keep real secrets out of the repo)
+*.local.ps1
+secrets.*
