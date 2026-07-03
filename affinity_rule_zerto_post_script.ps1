@@ -7,12 +7,15 @@
 # protected VMs to a specific set of ESXi hosts at the recovery site by creating
 # a vSphere DRS VM-to-Host affinity rule. After a failover or move, it ensures
 # the recovered VMs run only on the hosts you designate.
+#
 # To do this, the script creates three vSphere DRS objects in the recovery
 # cluster:
+#
 #   1. A host DRS group containing the designated host(s).
 #   2. A VM DRS group containing the protected VM(s).
 #   3. A "MustRunOn" VM-to-Host rule binding the VM group to the host group,
 #      confining the VMs to that set of hosts (and no hosts outside it).
+# 
 # All three carry a "Zerto_Created_" name prefix so they are easy to identify.
 # The script is built for a two-site, bidirectional setup. The SAME file is
 # deployed to BOTH ZVMs; at run time it detects which site it is recovering into
@@ -21,6 +24,7 @@
 # without maintaining two separate scripts.
 # The script is idempotent and safe to run repeatedly: existing groups and rules
 # are reused and added to rather than duplicated.
+# 
 # HOW TO USE
 # -----------------------------------------------------------------------------
 # 1. Edit the CONFIGURATION section below:
@@ -44,8 +48,8 @@
 #   - All hosts listed for a site must belong to the same DRS cluster.
 # OPERATION BEHAVIOR (driven by $env:ZertoOperation)
 # -----------------------------------------------------------------------------
-#   FailoverBeforeCommit (Failover Live) - runs and creates/updates the rule.
-#   MoveBeforeCommit     (Move)          - runs and creates/updates the rule.
+#   FailoverBeforeCommit (Failover Live) - runs; creates the rule, updates group membership.
+#   MoveBeforeCommit     (Move)          - runs; creates the rule, updates group membership.
 #   Test                 (Failover Test) - runs, but appends " - testing
 #                                          recovery" to each VM name to target
 #                                          the test VMs.
@@ -63,8 +67,43 @@
 # Zerto's $env:ZertoForce (see the CONFIGURATION and catch sections).
 # LOGGING
 # -----------------------------------------------------------------------------
-# INFO, WARN, and ERROR lines are always written to the log file. VERBOSE lines
-# are written (to both file and screen) only when -Verbose is supplied.
+# INFO, WARN, and ERROR lines go to the log file via a plain Out-File -Append (not
+# guarded, so it can throw on a bad path); the catch block keeps one guarded write for
+# the exception diagnostics. VERBOSE lines are written (to both file and screen) only
+# when -Verbose is supplied.
+# SCRIPT VERSION AND CHANGE LOG
+# -----------------------------------------------------------------------------
+# 1.1
+#   F1  Host and VM group membership adds are now idempotent: only members not
+#       already in the group are passed to -Add. This hardens re-runs against
+#       version-dependent behavior where re-adding an existing member can error
+#       on some PowerCLI or vCenter builds (that behavior is not confirmed across
+#       all versions; the filter is safe either way).
+#   F2  Empty VM-group creation now waits for the asynchronous vSphere reconfigure
+#       task to commit before the referencing rule is created. When an existing
+#       VM group is empty and VMs are present, it is populated through the same
+#       raw vSphere API path rather than Set-DrsClusterGroup -Add; -Add is used
+#       only for groups that already have at least one member. This is a
+#       precautionary, version-independent guard: Set-DrsClusterGroup -Add could
+#       not populate a previously-empty group before PowerCLI 12.1.0. The target
+#       appliance runs VMware.VimAutomation.Core 13.3.0 (past that fix), so the
+#       guard is not strictly required there, only defensive.
+#   F3  Success-path Disconnect-VIServer is best-effort so a cleanup failure can
+#       no longer flip a successful run into a reported failure.
+#   F4  VM inventory is fetched once instead of once per configured VM name.
+#   F5  An existing affinity rule is still left in place, but its enabled state,
+#       type, and referenced groups are checked and a WARN is logged on drift.
+#   F6  The Test-operation VM name projection is wrapped so a single-VM test run
+#       stays an array.
+#   F7  The write-access probe and directory fallbacks were removed: the
+#       New-Item/Remove-Item probe gives a false negative on the appliance (it
+#       fails in the output directory even though Out-File -Append there succeeds).
+#       The log is now written directly to $env:ZertoOutputDir with no probe and no
+#       ZertoWorkingDir/script-folder/temp fallback. Each Write-Log line is a plain
+#       -Append; only the catch block keeps one guarded write for the exception
+#       diagnostics.
+# 1.0
+#   Initial version.
 # =============================================================================
 
 [CmdletBinding()]
@@ -85,45 +124,53 @@ param()
 # operation is recovering INTO) against each site's VCenterIP. This lets the SAME
 # script run on both ZVMs and behave correctly in either direction of a Move
 # (Site A -> Site B, and later Site B -> Site A).
+# Each site is configured independently with its own values. This template ships
+# with per-site placeholders (<site_a_*> and <site_b_*>); fill in real values
+# locally before running.
 # Field reference:
 #   Name      - friendly label used only in logging.
 #   VCenterIP - MUST exactly match the hypervisor manager IP Zerto reports for
 #               the site (verify against the verbose log if unsure).
 #   VCUser    - vCenter account used to create the DRS objects.
 #   VCPw      - password for that account.
-#   Hosts     - one or more ESXi hosts the VM(s) must run on at this site. All
-#               hosts listed here must be in the same DRS cluster.
+#   Hosts     - ESXi host(s) the VM(s) must run on at this site, one per line; add
+#               more as needed. All hosts for a site must be in the same DRS cluster.
 $sites = @(
     @{
-        Name      = "Site A"
-        VCenterIP = "10.0.1.10"
-        VCUser    = "administrator@vsphere.local"
-        VCPw      = "CHANGE_ME"
+        Name      = "<site_a_name>"
+        VCenterIP = "<site_a_vc_ip>"
+        VCUser    = "<site_a_vc_username>"
+        VCPw      = "<site_a_vc_password>"
         Hosts     = @(
-            "10.0.1.1"
-            "10.0.1.2"
+            "<site_a_esxi_host_01>"
+            "<site_a_esxi_host_02>"
+            # "<site_a_esxi_host_03>"   # add more hosts as needed, one per line
         )
     }
     @{
-        Name      = "Site B"
-        VCenterIP = "10.0.2.10"
-        VCUser    = "administrator@vsphere.local"
-        VCPw      = "CHANGE_ME"
+        Name      = "<site_b_name>"
+        VCenterIP = "<site_b_vc_ip>"
+        VCUser    = "<site_b_vc_username>"
+        VCPw      = "<site_b_vc_password>"
         Hosts     = @(
-            "10.0.2.1"
-            "10.0.2.2"
+            "<site_b_esxi_host_01>"
+            "<site_b_esxi_host_02>"
+            # "<site_b_esxi_host_03>"   # add more hosts as needed, one per line
         )
     }
 )
 
 
 # --- VMS TO PIN ---
-# The VM(s) to include in the rule. Names are assumed identical at both sites.
-# List one VM per line (no commas needed). All listed VMs share the single rule.
+# A single shared list of VM(s) to include in the rule. The same names apply to
+# both sites because a VM keeps its name across a Move or Failover. List one VM in
+# quotes per line (no commas), and add more as needed; all listed VMs share the
+# single rule. This template uses <vm_name_*> placeholders; fill in real values
+# locally.
 $baseVmNames  = @(
-    "Win2022"
-    "Ubuntu24"
-    # "ThirdVM"
+    "<vm_name_01>"
+    "<vm_name_02>"
+    # "<vm_name_03>"   # add more VMs as needed, one per line
 )
 
 # --- BEHAVIOR OPTIONS ---
@@ -146,35 +193,34 @@ $ForceContinueOnError = $false
 # =============================================================================
 #  OUTPUT LOCATION
 # =============================================================================
-# Zerto provides the output directory in $env:ZertoOutputDir. The fallbacks below
-# only apply when running the script manually outside a Zerto operation.
-$OutputPath = $env:ZertoOutputDir
-if ([string]::IsNullOrEmpty($OutputPath)) {
-    # Manual-run fallbacks: prefer the script's own folder, then the current
-    # location, then the system temp directory.
-    if (-not [string]::IsNullOrEmpty($PSScriptRoot)) {
-        $OutputPath = $PSScriptRoot
-    } elseif ($PSCommandPath) {
-        $OutputPath = Split-Path -Parent $PSCommandPath
-    } else {
-        $OutputPath = (Get-Location).Path
-    }
+# The log goes ONLY to $env:ZertoOutputDir, the directory Zerto provides and the
+# only writable path on the restricted appliance. There is NO writability probe,
+# NO candidate fallback, and NO temp or working-directory substitution: a direct
+# Out-File -Append there is confirmed to succeed on the pod. On a manual run
+# outside Zerto the variable is empty; only the first log line below is guarded so
+# it does not throw, and no other directory is ever used.
+$OutputFile = if ([string]::IsNullOrEmpty($env:ZertoOutputDir)) {
+    $null
+} else {
+    Join-Path $env:ZertoOutputDir "affinity_rule_post_script_log.txt"
 }
-# Final safety net: if the resolved path is unusable, fall back to temp.
-if ([string]::IsNullOrEmpty($OutputPath) -or -not (Test-Path -LiteralPath $OutputPath)) {
-    $OutputPath = [System.IO.Path]::GetTempPath()
+
+# Immediate first line, before the PowerCLI import and the operation switch, so a
+# run is recorded even if later steps fail. Plain -Append; guarded only for the
+# empty (manual-run) case (Join-Path on an empty path would otherwise throw).
+if ($OutputFile) {
+    "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [INFO] script started; operation=$env:ZertoOperation; logDir=$env:ZertoOutputDir" | Out-File -FilePath $OutputFile -Append
 }
-$OutputFile = Join-Path $OutputPath "affinity_rule_post_script_log.txt"
 
 # =============================================================================
 #  LOGGING HELPER
 # =============================================================================
-# Write-Log writes a timestamped, leveled line to the log file (always) and, on a
-# best-effort basis, to the appropriate output stream for on-screen visibility.
+# Write-Log writes a timestamped, leveled line as a plain -Append to the
+# $env:ZertoOutputDir log file, and also emits it to the appropriate output stream
+# (best-effort, non-throwing) for on-screen visibility.
 # Levels: INFO (default), VERBOSE, WARN, ERROR.
 # VERBOSE lines are emitted only when -Verbose is supplied; otherwise they are
-# skipped for BOTH the file and the screen. INFO, WARN, and ERROR always reach
-# the file.
+# skipped for BOTH the file and the screen. INFO, WARN, and ERROR reach the file.
 # NON-INTERACTIVE DESIGN: the appliance launches this script headless, so the LOG
 # FILE is the source of truth. Screen output uses the information, warning, and
 # verbose streams, none of which throw, so a missing console cannot disrupt
@@ -197,7 +243,9 @@ function Write-Log {
     $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     $line = "[$timestamp] [$Level] $Text"
 
-    # The file write is the authoritative record and always happens first.
+    # File write: plain -Append to $env:ZertoOutputDir, which is confirmed writable
+    # on the appliance. No probe and no fallback. (A manual run with no output
+    # directory is out of scope; see OUTPUT LOCATION.)
     $line | Out-File -FilePath $OutputFile -Append
 
     # On-screen output via non-throwing streams (best-effort only).
@@ -208,10 +256,58 @@ function Write-Log {
     }
 }
 
+# =============================================================================
+#  HELPERS: DRS VM GROUP RECONFIGURE VIA RAW vSPHERE API
+# =============================================================================
+# New-DrsClusterGroup cannot create an empty VM group, and (before PowerCLI
+# 12.1.0) Set-DrsClusterGroup -Add cannot add VMs to an empty group. Both the
+# empty-group create and the empty-group populate paths therefore go through the
+# raw vSphere API. ReconfigureComputeResource_Task is ASYNCHRONOUS, so the caller
+# must wait for the task to commit before creating a rule that references the
+# group by name.
+function New-ClusterVmGroupSpec {
+    param(
+        [string]$Name,
+        [ValidateSet("add","edit")]
+        [string]$Operation,
+        $VmMoRefs = $null
+    )
+    $spec = New-Object VMware.Vim.ClusterConfigSpecEx
+    $groupSpec = New-Object VMware.Vim.ClusterGroupSpec
+    $groupSpec.operation = [VMware.Vim.ArrayUpdateOperation]$Operation
+    $groupSpec.Info = New-Object VMware.Vim.ClusterVmGroup
+    $groupSpec.Info.Name = $Name
+    if ($VmMoRefs) {
+        $groupSpec.Info.Vm = [VMware.Vim.ManagedObjectReference[]]$VmMoRefs
+    }
+    $spec.GroupSpec += $groupSpec
+    return $spec
+}
+
+function Invoke-ClusterReconfigAndWait {
+    param(
+        $ClusterView,
+        $Spec,
+        [string]$Description
+    )
+    # Returns nothing; throws on a non-success terminal task state.
+    $taskMoRef = $ClusterView.ReconfigureComputeResource_Task($Spec, $true)
+    $taskView  = Get-View -Id $taskMoRef
+    while ($taskView.Info.State -eq "running" -or $taskView.Info.State -eq "queued") {
+        Start-Sleep -Milliseconds 200
+        $taskView.UpdateViewData("Info.State")
+    }
+    if ($taskView.Info.State -ne "success") {
+        $taskErr = if ($taskView.Info.Error) { $taskView.Info.Error.LocalizedMessage } else { "unknown error" }
+        throw "$Description failed (task state: $($taskView.Info.State)): $taskErr"
+    }
+}
+
 try {
     Write-Log "============================================================"
     Write-Log " Zerto Post-Recovery Script: Create VM-to-Host Affinity Rule"
     Write-Log " Started: $(Get-Date)"
+    Write-Log " Script version: 1.1"
     Write-Log "============================================================"
 
     # --- DETERMINE THE ZERTO OPERATION ---
@@ -240,7 +336,7 @@ try {
         }
         # Failover Test - run, but target the test-named VMs.
         "Test" {
-            $vmNames = $baseVmNames | ForEach-Object { "$_ - testing recovery" }
+            $vmNames = @($baseVmNames | ForEach-Object { "$_ - testing recovery" })
             Write-Log "Operation 'Test' (Failover Test): targeting VM name(s): $($vmNames -join ', ')." "VERBOSE"
         }
         # Any other value - NO ACTION. Explicitly covers FailoverRollback,
@@ -368,12 +464,18 @@ try {
     }
 
     # --- LOOK UP THE VM(S) (NON-FATAL: CONTINUE EVEN IF SOME ARE MISSING) ---
-    # Exact-match filtering keeps names with wildcard characters literal and
-    # avoids accidentally matching multiple VMs via a wildcard in the name.
+    # Fetch the full VM inventory ONCE, then exact-match each requested name
+    # against it. Exact-match filtering keeps names with wildcard characters
+    # literal and avoids accidentally matching multiple VMs via a wildcard in the
+    # name. Fetching once (rather than calling Get-VM per name) avoids repeated
+    # full-inventory enumerations on large vCenters, mirroring host resolution.
+    Write-Log "Retrieving VM inventory..." "VERBOSE"
+    $allVms = @(Get-VM -ErrorAction SilentlyContinue)
+    Write-Log "Inventory returned $($allVms.Count) VM(s)." "VERBOSE"
     $foundVms = @()
     foreach ($name in $vmNames) {
         Write-Log "Looking up VM '$name'..." "VERBOSE"
-        $vmMatches = @(Get-VM -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $name })
+        $vmMatches = @($allVms | Where-Object { $_.Name -eq $name })
         if ($vmMatches.Count -eq 1) {
             $foundVms += $vmMatches[0]
             $f = $vmMatches[0]
@@ -386,13 +488,23 @@ try {
     }
     Write-Log "VMs resolved: $($foundVms.Count) of $($vmNames.Count) requested."
 
-    # --- STEP 1: HOST DRS GROUP (ALWAYS CREATED) ---
+    # --- STEP 1: HOST DRS GROUP (CREATED OR UPDATED) ---
     Write-Log "Checking for existing host group '$hostGroupName'..." "VERBOSE"
     $hostGroup = Get-DrsClusterGroup -Cluster $cluster -Name $hostGroupName -ErrorAction SilentlyContinue
     if ($hostGroup) {
-        Write-Log "Host group '$hostGroupName' already exists (members: $($hostGroup.Member.Count)), adding host(s) to it." "VERBOSE"
-        Set-DrsClusterGroup -DrsClusterGroup $hostGroup -VMHost $vmhosts -Add -Confirm:$false | Out-Null
-        Write-Log "Host(s) added to existing group '$hostGroupName': $($vmhosts.Name -join ', ')"
+        $existingHostMembers = @($hostGroup.Member)
+        Write-Log "Host group '$hostGroupName' already exists (members: $($existingHostMembers.Count))." "VERBOSE"
+        # Idempotent add: only pass hosts that are not already members so a re-run
+        # does not re-add an existing member. That hardens against version-dependent
+        # behavior where re-adding an existing member can error on some PowerCLI or
+        # vCenter builds.
+        $hostsToAdd = @($vmhosts | Where-Object { $existingHostMembers -notcontains $_.Id })
+        if ($hostsToAdd.Count -gt 0) {
+            Set-DrsClusterGroup -DrsClusterGroup $hostGroup -VMHost $hostsToAdd -Add -Confirm:$false | Out-Null
+            Write-Log "Host(s) added to existing group '$hostGroupName': $($hostsToAdd.Name -join ', ')"
+        } else {
+            Write-Log "All configured host(s) already members of '$hostGroupName'; nothing to add."
+        }
     } else {
         Write-Log "Creating host group '$hostGroupName' with host(s): $($vmhosts.Name -join ', ')."
         New-DrsClusterGroup -Cluster $cluster -Name $hostGroupName -VMHost $vmhosts | Out-Null
@@ -403,11 +515,32 @@ try {
     Write-Log "Checking for existing VM group '$vmGroupName'..." "VERBOSE"
     $vmGroup = Get-DrsClusterGroup -Cluster $cluster -Name $vmGroupName -ErrorAction SilentlyContinue
     if ($vmGroup) {
-        Write-Log "VM group '$vmGroupName' already exists (members: $($vmGroup.Member.Count))."
+        $existingVmMembers = @($vmGroup.Member)
+        Write-Log "VM group '$vmGroupName' already exists (members: $($existingVmMembers.Count))."
         if ($foundVms.Count -gt 0) {
-            Write-Log "Adding $($foundVms.Count) VM(s) to existing VM group."
-            Set-DrsClusterGroup -DrsClusterGroup $vmGroup -VM $foundVms -Add -Confirm:$false | Out-Null
-            Write-Log "VM(s) added to group '$vmGroupName': $($foundVms.Name -join ', ')" "VERBOSE"
+            # Idempotent add: only consider VMs that are not already members.
+            $vmsToAdd = @($foundVms | Where-Object { $existingVmMembers -notcontains $_.Id })
+            if ($vmsToAdd.Count -eq 0) {
+                Write-Log "All resolved VM(s) already members of '$vmGroupName'; nothing to add." "VERBOSE"
+            } elseif ($existingVmMembers.Count -eq 0) {
+                # The group exists but is EMPTY (created earlier with no VMs).
+                # Set-DrsClusterGroup -Add cannot populate an empty group before
+                # PowerCLI 12.1.0, so populate it through the raw vSphere API
+                # instead. Correct on all PowerCLI versions (precautionary here,
+                # since the appliance runs 13.3.0).
+                Write-Log "VM group '$vmGroupName' is empty; populating it via the vSphere API with $($vmsToAdd.Count) VM(s)."
+                $moRefs = @($vmsToAdd | ForEach-Object { $_.ExtensionData.MoRef })
+                $spec = New-ClusterVmGroupSpec -Name $vmGroupName -Operation "edit" -VmMoRefs $moRefs
+                $clusterView = Get-View -Id $cluster.Id
+                Invoke-ClusterReconfigAndWait -ClusterView $clusterView -Spec $spec -Description "Populate empty VM group '$vmGroupName'"
+                Write-Log "VM(s) added to group '$vmGroupName': $($vmsToAdd.Name -join ', ')" "VERBOSE"
+            } else {
+                # Group already has at least one member: Set-DrsClusterGroup -Add
+                # is safe here on all supported versions.
+                Write-Log "Adding $($vmsToAdd.Count) VM(s) to existing VM group."
+                Set-DrsClusterGroup -DrsClusterGroup $vmGroup -VM $vmsToAdd -Add -Confirm:$false | Out-Null
+                Write-Log "VM(s) added to group '$vmGroupName': $($vmsToAdd.Name -join ', ')" "VERBOSE"
+            }
         }
     } else {
         if ($foundVms.Count -gt 0) {
@@ -420,23 +553,21 @@ try {
             # directly. The rule is still built so it applies once VMs appear.
             Write-Log "Creating empty VM group '$vmGroupName' (no target VMs present yet)."
             Write-Log "Building ClusterConfigSpecEx with empty ClusterVmGroup via vSphere API..." "VERBOSE"
-            $spec = New-Object VMware.Vim.ClusterConfigSpecEx
-            $groupSpec = New-Object VMware.Vim.ClusterGroupSpec
-            $groupSpec.operation = [VMware.Vim.ArrayUpdateOperation]::add
-            $groupSpec.Info = New-Object VMware.Vim.ClusterVmGroup
-            $groupSpec.Info.Name = $vmGroupName
-            $spec.GroupSpec += $groupSpec
+            $spec = New-ClusterVmGroupSpec -Name $vmGroupName -Operation "add"
             Write-Log "Retrieving cluster view (MoRef: $($cluster.Id))..." "VERBOSE"
             $clusterView = Get-View -Id $cluster.Id
-            Write-Log "Calling ReconfigureComputeResource_Task..." "VERBOSE"
-            $clusterView.ReconfigureComputeResource_Task($spec, $true) | Out-Null
-            # Refresh the reference now that the group exists
+            Write-Log "Calling ReconfigureComputeResource_Task and waiting for it to commit..." "VERBOSE"
+            Invoke-ClusterReconfigAndWait -ClusterView $clusterView -Spec $spec -Description "Create empty VM group '$vmGroupName'"
+            # Refresh the reference now that the group exists.
             $vmGroup = Get-DrsClusterGroup -Cluster $cluster -Name $vmGroupName -ErrorAction SilentlyContinue
+            if (-not $vmGroup) {
+                throw "Empty VM group '$vmGroupName' was reported created but could not be read back."
+            }
             Write-Log "Empty VM group '$vmGroupName' created." "VERBOSE"
         }
     }
 
-    # --- STEP 3: VM-TO-HOST AFFINITY RULE (ALWAYS CREATED) ---
+    # --- STEP 3: VM-TO-HOST AFFINITY RULE (CREATED IF MISSING) ---
     # Type "MustRunOn" makes this a required rule: the VMs are confined to the
     # host group and cannot run elsewhere. For a preferential rule that still
     # allows other hosts, change -Type to ShouldRunOn.
@@ -444,6 +575,23 @@ try {
     $rule = Get-DrsVMHostRule -Cluster $cluster -Name $ruleName -ErrorAction SilentlyContinue
     if ($rule) {
         Write-Log "Rule '$ruleName' already exists, leaving it in place."
+        # Leaving an existing rule untouched is correct: it binds the VM and host
+        # groups BY NAME, and this script maintains those same-named groups, so
+        # membership changes flow through automatically. The rule is NOT
+        # auto-reconciled, but drift from the intended state is logged as a WARN so
+        # manual changes are visible.
+        if (-not $rule.Enabled) {
+            Write-Log "Existing rule '$ruleName' is DISABLED; it will not enforce placement until re-enabled." "WARN"
+        }
+        if ($rule.VMGroupName -and $rule.VMGroupName -ne $vmGroupName) {
+            Write-Log "Existing rule '$ruleName' references VM group '$($rule.VMGroupName)', not '$vmGroupName'." "WARN"
+        }
+        if ($rule.AffineHostGroupName -and $rule.AffineHostGroupName -ne $hostGroupName) {
+            Write-Log "Existing rule '$ruleName' references host group '$($rule.AffineHostGroupName)', not '$hostGroupName'." "WARN"
+        }
+        if (($rule.PSObject.Properties.Name -contains "Mandatory") -and (-not $rule.Mandatory)) {
+            Write-Log "Existing rule '$ruleName' is preferential (ShouldRunOn), not required (MustRunOn)." "WARN"
+        }
     } else {
         Write-Log "Creating VM-to-Host rule '$ruleName' (must run on host group)."
         New-DrsVMHostRule -Cluster $cluster -Name $ruleName `
@@ -456,11 +604,13 @@ try {
     if ($foundVms.Count -gt 0) {
         Write-Log "Affinity rule configured: $($foundVms.Name -join ', ') must run on host(s): $($vmhosts.Name -join ', ')."
     } else {
-        Write-Log "Host group, empty VM group, and rule created. Add the target VM(s) to '$vmGroupName' once they exist."
+        Write-Log "Host group and rule in place; no target VM(s) resolved this run, so '$vmGroupName' is unchanged."
     }
 
     Write-Log "Disconnecting from vCenter '$strVCenterIP'..." "VERBOSE"
-    Disconnect-VIServer -Server $strVCenterIP -Confirm:$false
+    # Best-effort: a cleanup failure here must not divert a successful run into the
+    # catch block, which would otherwise report failure to Zerto.
+    Disconnect-VIServer -Server $strVCenterIP -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
     Write-Log " Completed: $(Get-Date)"
     # Success: report exit code 0 to Zerto.
     exit 0
@@ -469,12 +619,19 @@ catch {
     # --- ERROR HANDLING ---
     # Log full diagnostics, clean up any open session, then decide whether the
     # failure should fail the recovery (see the force evaluation below).
-    Write-Log "Operation failed: $($_.Exception.Message)" "ERROR"
-    Write-Log "Exception type:    $($_.Exception.GetType().FullName)" "ERROR"
-    Write-Log "Failed at line:    $($_.InvocationInfo.ScriptLineNumber)" "ERROR"
-    Write-Log "Offending command: $($_.InvocationInfo.Line.Trim())" "ERROR"
-    Write-Log "Stack trace:" "ERROR"
-    $_.ScriptStackTrace | Out-File -FilePath $OutputFile -Append
+    # Record the full exception. Minimal guard: a logging failure here must not
+    # mask the real exception or crash before the force evaluation runs below.
+    $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $diag = @(
+        "[$ts] [ERROR] Operation failed: $($_.Exception.Message)"
+        "[$ts] [ERROR] Exception type:    $($_.Exception.GetType().FullName)"
+        "[$ts] [ERROR] Failed at line:    $($_.InvocationInfo.ScriptLineNumber)"
+        "[$ts] [ERROR] Offending command: $($_.InvocationInfo.Line.Trim())"
+        "[$ts] [ERROR] Stack trace:"
+        $_.ScriptStackTrace
+    )
+    try { $diag | Out-File -FilePath $OutputFile -Append -ErrorAction Stop } catch { }
+    $diag | ForEach-Object { Write-Information $_ -InformationAction Continue }
 
     # Best-effort cleanup of any open vCenter session.
     Disconnect-VIServer -Server * -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
