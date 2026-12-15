@@ -122,7 +122,8 @@
 #   F8  Fixed the idempotent add (1.1 F1). It did not work in 1.1: it compared
 #       group members (host and VM objects) to Id strings, which never match, so
 #       every re-run passed all hosts and VMs to -Add again. It now compares Id
-#       strings on both sides.
+#       strings on both sides. Null members are dropped, so a group that
+#       reports no members counts as empty and the 1.1 F2 empty-group path runs.
 #   F9  Fixed the drift checks on an existing rule (1.1 F5). Three of the four
 #       checks did not work in 1.1: they read VMGroupName, AffineHostGroupName,
 #       and Mandatory, which Get-DrsVMHostRule does not return, so they could
@@ -577,8 +578,9 @@ function Invoke-RuleSet {
     $hostGroup = Get-DrsClusterGroup -Cluster $cluster -Name $hostGroupName -ErrorAction SilentlyContinue
     if ($hostGroup) {
         # Member holds host objects, not Id strings, so collect their Ids first.
-        # Comparing a host object to an Id string never matches.
-        $existingHostIds = @($hostGroup.Member | ForEach-Object { $_.Id })
+        # Comparing a host object to an Id string never matches. Null entries are
+        # dropped so an empty group counts as 0 members, not 1.
+        $existingHostIds = @($hostGroup.Member | Where-Object { $null -ne $_ } | ForEach-Object { $_.Id })
         Write-Log "$tag Host group '$hostGroupName' already exists (members: $($existingHostIds.Count))." "VERBOSE"
         # Idempotent add: only pass hosts that are not already members so a re-run
         # does not re-add an existing member. That hardens against version-dependent
@@ -601,8 +603,10 @@ function Invoke-RuleSet {
     Write-Log "$tag Checking for existing VM group '$vmGroupName'..." "VERBOSE"
     $vmGroup = Get-DrsClusterGroup -Cluster $cluster -Name $vmGroupName -ErrorAction SilentlyContinue
     if ($vmGroup) {
-        # Member holds VM objects, not Id strings, so collect their Ids first.
-        $existingVmIds = @($vmGroup.Member | ForEach-Object { $_.Id })
+        # Member holds VM objects, not Id strings, so collect their Ids first. Null
+        # entries are dropped so an empty group counts as 0 members, not 1, and
+        # the empty-group path below (1.1 F2) is taken.
+        $existingVmIds = @($vmGroup.Member | Where-Object { $null -ne $_ } | ForEach-Object { $_.Id })
         Write-Log "$tag VM group '$vmGroupName' already exists (members: $($existingVmIds.Count))."
         if ($foundVms.Count -gt 0) {
             # Idempotent add: only consider VMs that are not already members.
