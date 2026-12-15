@@ -128,6 +128,8 @@
 #       checks did not work in 1.1: they read VMGroupName, AffineHostGroupName,
 #       and Mandatory, which Get-DrsVMHostRule does not return, so they could
 #       never warn. They now read VMGroup.Name, VMHostGroup.Name, and Type. The
+#       rule-type WARN now prints the rule's real type (for example ShouldRunOn
+#       or MustNotRunOn) instead of always saying ShouldRunOn. The
 #       disabled-rule check already worked. Drift is still a WARN only: it does
 #       not fail the rule set or change the exit code.
 #   F10 Each rule set runs in its own try/catch. A failed rule set is logged and
@@ -702,7 +704,7 @@ function Invoke-RuleSet {
             Write-Log "$tag Existing rule '$ruleName' references host group '$($rule.VMHostGroup.Name)', not '$hostGroupName'." "WARN"
         }
         if ($rule.Type -and "$($rule.Type)" -ne 'MustRunOn') {
-            Write-Log "$tag Existing rule '$ruleName' is preferential (ShouldRunOn), not required (MustRunOn)." "WARN"
+            Write-Log "$tag Existing rule '$ruleName' is type $($rule.Type), not required (MustRunOn)." "WARN"
         }
     } else {
         Write-Log "$tag Creating VM-to-Host rule '$ruleName' (must run on host group)."

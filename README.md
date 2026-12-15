@@ -276,7 +276,8 @@ fail the rule set.
 - **F9**: Fixed the drift checks from 1.1 F5. **Three of the four checks did not work in
   1.1**: they read properties that `Get-DrsVMHostRule` does not return, so the wrong
   VM group, wrong host group, and wrong rule type warnings could never appear. Only the
-  disabled-rule warning worked. Drift is still a `WARN` only.
+  disabled-rule warning worked. The rule-type warning now prints the rule's real type.
+  Drift is still a `WARN` only.
 - **F10**: Each rule set runs in its own try/catch. If any rule set fails, one summary
   error goes to the existing catch block and force evaluation, which are unchanged.
 - **F11**: Summary block at the end of the log, one line per rule set, plus the total
