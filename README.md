@@ -1,62 +1,73 @@
 # Zerto Post-Recovery Script: Create VM-to-Host Affinity Rule
 
-A [Zerto](https://www.zerto.com/) post-recovery PowerShell script that pins one or
-more protected VMs to a specific set of ESXi hosts at the recovery site by creating
-a vSphere DRS **VM-to-Host affinity rule**. After a failover or move, it ensures the
-recovered VMs run only on the hosts you designate.
+A [Zerto](https://www.zerto.com/) post-recovery PowerShell script that pins protected
+VMs to chosen ESXi hosts at the recovery site by creating vSphere DRS **VM-to-Host
+affinity rules**. After a failover or move, it makes sure the recovered VMs run only on
+the hosts you choose.
 
-## What it does
+## What It Does
 
-On each run, the script creates (or reuses) three vSphere DRS objects in the recovery
-cluster:
+Each site has one or more **rule sets**. A rule set is a named list of VMs plus the list
+of hosts those VMs must run on. Rule sets can be in different DRS clusters or in the
+same cluster.
 
-1. A **host DRS group** containing the designated host(s).
-2. A **VM DRS group** containing the protected VM(s).
+On each run, for each rule set, the script creates (or reuses) three vSphere DRS objects
+in the cluster that holds the rule set's hosts:
+
+1. A **host DRS group** containing the rule set's host(s).
+2. A **VM DRS group** containing the rule set's VM(s).
 3. A **`MustRunOn` VM-to-Host rule** binding the VM group to the host group, confining
    the VMs to that set of hosts (and no hosts outside it).
 
-All three carry a `Zerto_Created_` name prefix so they are easy to identify.
+The object names include the rule set name and a `Zerto_Created_` prefix, so they are
+easy to identify (see [DRS Object Names](#drs-object-names-optional)).
+
+If one rule set fails, the script logs the error and goes on with the next rule set. At
+the end, it reports the run as failed (see
+[Error Handling and Exit Codes](#error-handling-and-exit-codes)).
 
 To make a rule *preferential* (allow other hosts when the preferred ones are
 unavailable) instead of *required*, change the rule `-Type` from `MustRunOn` to
 `ShouldRunOn` in Step 3 of the script.
 
-## Bidirectional, single-file design
+## Bidirectional, Single-File Design
 
 The **same file** is deployed to **both** ZVMs. At run time it detects which site it
-is recovering *into* — by matching `$env:ZertoHypervisorManagerIP` against each
-configured site's `VCenterIP` — and applies that site's vCenter, credentials, and
-hosts automatically. This supports moving workloads from Site A to Site B and, later,
+is recovering *into* (by matching `$env:ZertoHypervisorManagerIP` against each
+configured site's `VCenterIP`) and applies that site's vCenter, credentials, and
+rule sets automatically. This supports moving workloads from Site A to Site B and, later,
 back again, without maintaining two separate scripts.
 
 The script is **idempotent**: existing groups and rules are reused rather than
 duplicated, and only members not already present are added, so it is safe to run
 repeatedly (re-failover, re-move, or re-test).
 
-## Operation behavior
+## Operation Behavior
 
 Behavior is driven by `$env:ZertoOperation`:
 
 | Operation              | Zerto action   | Behavior                                                        |
 | ---------------------- | -------------- | -------------------------------------------------------------- |
-| `FailoverBeforeCommit` | Failover Live  | Runs; creates the rule and updates group membership.          |
-| `MoveBeforeCommit`     | Move           | Runs; creates the rule and updates group membership.          |
-| `Test`                 | Failover Test  | Runs, but appends `" - testing recovery"` to each VM name to target the test VMs. |
-| *Any other value*      | —              | **No action**; exits cleanly (`0`) before connecting. Covers failover rollback, move rollback, test teardown, and any empty or unrecognized value. |
+| `FailoverBeforeCommit` | Failover Live  | Runs; creates the rules and updates group membership.         |
+| `MoveBeforeCommit`     | Move           | Runs; creates the rules and updates group membership.         |
+| `Test`                 | Failover Test  | Runs, but appends `" - testing recovery"` to each VM name in every rule set to target the test VMs. |
+| *Any other value*      | None           | **No action**; exits cleanly (`0`) before connecting. Covers failover rollback, move rollback, test teardown, and any empty or unrecognized value. |
 
 This strict allowlist guarantees the rule logic never runs during a rollback, even
 though a post-recovery script also fires in that case.
 
 ## Requirements
 
-- **PowerShell Core** — installed on the Linux-based ZVM Appliance by default.
-- **VMware PowerCLI** — available on the appliance. Validated against
+- **PowerShell Core**: installed on the Linux-based ZVM Appliance by default.
+- **VMware PowerCLI**: available on the appliance. Validated against
   `VMware.VimAutomation.Core` **13.3.0**. The empty-VM-group populate path is written to
   work on any PowerCLI version: it uses the raw vSphere API rather than relying on
   `Set-DrsClusterGroup -Add`, which could not populate a previously-empty group before
   PowerCLI 12.1.0.
-- **DRS enabled** on the recovery cluster (VM-to-Host rules require DRS).
-- All hosts listed for a site must belong to the **same DRS cluster**.
+- **DRS enabled** on each cluster that holds a rule set's hosts (VM-to-Host rules
+  require DRS).
+- All hosts in one rule set must belong to the **same DRS cluster**. This is a vSphere
+  limit. Different rule sets may use different clusters.
 
 ## Configuration
 
@@ -69,40 +80,101 @@ Edit the `CONFIGURATION` section near the top of
   - `VCenterIP`: must exactly match the value Zerto reports in
     `$env:ZertoHypervisorManagerIP` for that site.
   - `VCUser` / `VCPw`: the vCenter account and password used to create the DRS objects.
-  - `Hosts`: the ESXi host(s) the VM(s) must run on at this site, listed one per line and
-    extendable as needed. All hosts for a site must be in the same DRS cluster.
-- **`$baseVmNames`**: a single shared list of VM(s) to pin. The same names apply to both
-  sites because a VM keeps its name across a Move or Failover. List one per line,
-  extendable as needed.
-- **`$ForceContinueOnError`** — whether an error should fail the recovery (see below).
+  - `Rules`: the site's rule sets, one `@{ ... }` block per rule set. Add more blocks
+    as needed.
+- **`$namePrefix`**: the prefix for the DRS object names (see below).
+- **`$ForceContinueOnError`**: whether an error should fail the recovery (see below).
 
-### DRS object names (optional)
+Each rule set has three fields:
 
-The three DRS objects the script creates use a `Zerto_Created_` prefix by default, so
-they are easy to spot in vCenter. These names are optional to change. They are not in the
-top `CONFIGURATION` section; they are set together in the **DERIVED NAMES** block in the
-script body:
+- `Name`: a short label you choose, for example `Prod` or `SQL`. Use only letters,
+  digits, dash (`-`), and underscore (`_`). It is part of the DRS object names and
+  appears in the log. Each `Name` must be unique within a site (ignoring case).
+- `Hosts`: the ESXi host(s) the rule set's VMs must run on. All hosts in one rule set
+  must be in the same DRS cluster. Different rule sets may use different clusters, and
+  a host may be in more than one rule set. You never type the cluster in; the script
+  works it out from the hosts.
+- `VMs`: the VM(s) this rule set pins. A VM keeps its name across a Move or Failover,
+  so list the same VM names at both sites. A VM can be in only **one** rule set per
+  site, because two `MustRunOn` rules on one VM would conflict.
 
-- **`$vmGroupName`** (default `Zerto_Created_VMGroup`) sets the VM DRS group name.
-- **`$hostGroupName`** (default `Zerto_Created_HostGroup`) sets the host DRS group name.
-- **`$ruleName`** (default `Zerto_Created_MustRunOn`) sets the VM-to-Host rule name.
+List one value in quotes per line (no commas). This example shows one site with two
+rule sets. Site B follows the same layout with its own vCenter, hosts, and rule sets:
 
-If you change them, keep these points in mind:
+```powershell
+$sites = @(
+    @{
+        Name      = "<site_a_name>"
+        VCenterIP = "<site_a_vc_ip>"
+        VCUser    = "<site_a_vc_username>"
+        VCPw      = "<site_a_vc_password>"
+        Rules     = @(
+            @{
+                Name  = "<site_a_rule_01_name>"
+                Hosts = @(
+                    "<site_a_rule_01_esxi_host_01>"
+                    "<site_a_rule_01_esxi_host_02>"
+                )
+                VMs   = @(
+                    "<vm_name_01>"
+                    "<vm_name_02>"
+                )
+            }
+            @{
+                Name  = "<site_a_rule_02_name>"
+                Hosts = @(
+                    "<site_a_rule_02_esxi_host_01>"
+                )
+                VMs   = @(
+                    "<vm_name_03>"
+                )
+            }
+        )
+    }
+    # Site B follows the same layout with its own rule sets.
+)
+```
 
-- Use the same names on both site ZVMs, so either direction of a Move or Failover manages
-  the same objects.
-- The script finds and reuses objects by these exact names. If you rename them after the
-  objects already exist under the old names, the next run creates a new set under the new
-  names and leaves the old set in place. Remove the old objects in vCenter to avoid
-  duplicates.
-- Keeping a clear shared prefix (such as `Zerto_Created_`) is recommended so the objects
-  stay easy to identify.
+### Config Check
+
+Before it loads PowerCLI or connects to vCenter, the script checks the selected site's
+rule sets. The run stops with a clear `ERROR` in the log, and nothing is changed in
+vCenter, if:
+
+- the site has no rule sets;
+- a rule set has no `Name`, no `Hosts`, or no `VMs`;
+- a `Name` has characters other than letters, digits, dash, or underscore;
+- two rule sets have the same `Name` (ignoring case);
+- the same VM is listed in two rule sets (ignoring case).
+
+A host or VM listed twice inside the **same** rule set is not an error. The extra copy
+is removed and a `WARN` is logged.
+
+### DRS Object Names (Optional)
+
+Each rule set gets its own three DRS objects. For a rule set with `Name = "Prod"` and
+the default prefix, the names are:
+
+- `Zerto_Created_Prod_HostGroup` (host DRS group)
+- `Zerto_Created_Prod_VMGroup` (VM DRS group)
+- `Zerto_Created_Prod_MustRunOn` (VM-to-Host rule)
+
+The `Zerto_Created_` part comes from **`$namePrefix`** in the `CONFIGURATION` section.
+Changing it is optional. If you change it, keep these points in mind:
+
+- Use the same prefix and the same rule set names on both site ZVMs, so either direction
+  of a Move or Failover manages the same objects.
+- The script finds and reuses objects by their exact names. If you change the prefix or
+  rename a rule set after its objects exist, the next run creates a new set under the
+  new names and leaves the old set in place. Remove the old objects in vCenter by hand.
+- Keeping a clear shared prefix is recommended so the objects stay easy to identify.
 
 > [!WARNING]
 > The committed copy is a sanitized template that uses `<site_a_*>` / `<site_b_*>` and
-> `<vm_name_*>` placeholders. Fill in your real vCenter IPs, credentials, hosts, and VM
-> names **locally** before running, and do not commit real credentials. Consider a
-> dedicated least-privilege vCenter service account rather than a full administrator.
+> `<vm_name_*>` placeholders. Fill in your real vCenter IPs, credentials, rule set
+> names, hosts, and VM names **locally** before running, and do not commit real
+> credentials. The placeholder rule set names fail the config check on purpose. Consider
+> a dedicated least-privilege vCenter service account rather than a full administrator.
 
 ## Usage
 
@@ -120,16 +192,37 @@ If you change them, keep these points in mind:
    logging. Set `$env:ZertoOutputDir` to a writable path first if running manually. Run
    with `-Verbose` for a detailed trace.
 
-## Error handling & exit codes
+## Upgrading From 1.1
+
+Version 1.2 uses new object names that include the rule set name. It does **not**
+migrate, rename, or delete the objects that 1.1 created with the old fixed names. After
+you deploy 1.2, remove the old objects by hand in vCenter:
+
+1. Delete the rule `Zerto_Created_MustRunOn` first, because it uses both groups.
+2. Then delete the groups `Zerto_Created_VMGroup` and `Zerto_Created_HostGroup`.
+
+Do this on each cluster that has them, at both sites.
+
+When you move your 1.1 settings to 1.2, the old site `Hosts` list and the old
+`$baseVmNames` list become a rule set: give it a `Name`, and copy the hosts into its
+`Hosts` list and the VM names into its `VMs` list.
+
+## Error Handling and Exit Codes
 
 | Exit code | Meaning                                                        |
 | --------- | ------------------------------------------------------------- |
 | `0`       | Success, or a no-action operation (e.g. rollback).            |
-| `1`       | An error occurred and force-continue was not enabled.         |
+| `1`       | An error occurred and force-continue was not enabled. This includes a failed config check and a run where one or more rule sets failed. |
+
+Each rule set runs on its own. If one rule set fails, the error is logged and the
+script goes on with the next rule set. After the last rule set, if any failed, the
+script raises one summary error.
 
 On error, behavior is governed by `$ForceContinueOnError` combined with Zerto's
 `$env:ZertoForce`: if **either** indicates force, the script logs the error but exits
-`0` so the recovery operation continues.
+`0` so the recovery operation continues. The force evaluation also runs for errors
+before or during the vCenter connection (for example a wrong password). After an
+error, the last log lines show the force evaluation and `Exiting 0.` or `Exiting 1.`
 
 ## Logging
 
@@ -141,32 +234,30 @@ so it is not guarded and can throw on a bad path). The one exception is the `cat
 block, which writes the exception diagnostics through a single guarded append so that a
 logging failure there cannot mask the real error before the force evaluation runs.
 
+Log lines for one rule set start with `[<rule set name>]`. After the last rule set, a
+summary block lists one line per rule set with its cluster, hosts, the number of VMs
+added this run, the number already in the group, the number skipped (missing,
+ambiguous, or in the wrong cluster), and the result. It also shows the total run time,
+which you can compare with the VPG script timeout.
+
+A VM that is not in the same cluster as its rule set's hosts is skipped with a `WARN`,
+because vCenter would reject it.
+
 If an existing affinity rule is found to have drifted from the intended state (disabled,
 or pointing at a different VM/host group or rule type), the rule is **left in place** and
-a `WARN` is logged — the script does not auto-reconcile it.
+a `WARN` is logged. The script does not auto-reconcile it, and a drift warning does not
+fail the rule set.
 
-## Version history
+## Version History
 
-**1.1**
-- **F1** — Idempotent group membership adds: only members not already in a group are
-  passed to `-Add`.
-- **F2** — Async-safe, version-independent empty-VM-group create/populate via the raw
-  vSphere API (waits for the reconfigure task to commit before the rule is created).
-- **F3** — Best-effort success-path `Disconnect-VIServer`, so a cleanup error can no
-  longer flip a successful run into a reported failure.
-- **F4** — VM inventory fetched once instead of once per configured VM name.
-- **F5** — `WARN` on existing-rule drift (disabled / wrong groups / wrong type); no
-  auto-reconcile.
-- **F6** — Test-mode VM name list is always an array.
-- **F7** — The write-access probe and directory fallbacks were **removed**: the
-  `New-Item`/`Remove-Item` probe gives a false negative on the appliance (it fails in the
-  output directory even though `Out-File -Append` there succeeds). The log is now written
-  directly to `$env:ZertoOutputDir`, with no probe and no
-  `$env:ZertoWorkingDir`/script-folder/temp fallback.
+- **1.2**: Several rule sets per site, a config check before the PowerCLI import, and
+  fixes for 1.1 features that did not work (the idempotent add, the drift checks, and
+  the exit code after an error).
+- **1.1**: Idempotent group adds, safe handling of empty VM groups, a best-effort
+  disconnect, and logging straight to `$env:ZertoOutputDir`.
+- **1.0**: Initial version.
 
-See the `SCRIPT VERSION AND CHANGE LOG` block at the top of the script for full detail.
-
-**1.0** — Initial version.
+See [CHANGELOG.md](CHANGELOG.md) for every change, listed by F-number.
 
 ## Disclaimer
 
