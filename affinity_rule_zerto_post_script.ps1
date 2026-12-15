@@ -492,13 +492,15 @@ try {
     Write-Log "Checking for existing host group '$hostGroupName'..." "VERBOSE"
     $hostGroup = Get-DrsClusterGroup -Cluster $cluster -Name $hostGroupName -ErrorAction SilentlyContinue
     if ($hostGroup) {
-        $existingHostMembers = @($hostGroup.Member)
-        Write-Log "Host group '$hostGroupName' already exists (members: $($existingHostMembers.Count))." "VERBOSE"
+        # Member holds host objects, not Id strings, so collect their Ids first.
+        # Comparing a host object to an Id string never matches.
+        $existingHostIds = @($hostGroup.Member | ForEach-Object { $_.Id })
+        Write-Log "Host group '$hostGroupName' already exists (members: $($existingHostIds.Count))." "VERBOSE"
         # Idempotent add: only pass hosts that are not already members so a re-run
         # does not re-add an existing member. That hardens against version-dependent
         # behavior where re-adding an existing member can error on some PowerCLI or
         # vCenter builds.
-        $hostsToAdd = @($vmhosts | Where-Object { $existingHostMembers -notcontains $_.Id })
+        $hostsToAdd = @($vmhosts | Where-Object { $existingHostIds -notcontains $_.Id })
         if ($hostsToAdd.Count -gt 0) {
             Set-DrsClusterGroup -DrsClusterGroup $hostGroup -VMHost $hostsToAdd -Add -Confirm:$false | Out-Null
             Write-Log "Host(s) added to existing group '$hostGroupName': $($hostsToAdd.Name -join ', ')"
@@ -515,14 +517,15 @@ try {
     Write-Log "Checking for existing VM group '$vmGroupName'..." "VERBOSE"
     $vmGroup = Get-DrsClusterGroup -Cluster $cluster -Name $vmGroupName -ErrorAction SilentlyContinue
     if ($vmGroup) {
-        $existingVmMembers = @($vmGroup.Member)
-        Write-Log "VM group '$vmGroupName' already exists (members: $($existingVmMembers.Count))."
+        # Member holds VM objects, not Id strings, so collect their Ids first.
+        $existingVmIds = @($vmGroup.Member | ForEach-Object { $_.Id })
+        Write-Log "VM group '$vmGroupName' already exists (members: $($existingVmIds.Count))."
         if ($foundVms.Count -gt 0) {
             # Idempotent add: only consider VMs that are not already members.
-            $vmsToAdd = @($foundVms | Where-Object { $existingVmMembers -notcontains $_.Id })
+            $vmsToAdd = @($foundVms | Where-Object { $existingVmIds -notcontains $_.Id })
             if ($vmsToAdd.Count -eq 0) {
                 Write-Log "All resolved VM(s) already members of '$vmGroupName'; nothing to add." "VERBOSE"
-            } elseif ($existingVmMembers.Count -eq 0) {
+            } elseif ($existingVmIds.Count -eq 0) {
                 # The group exists but is EMPTY (created earlier with no VMs).
                 # Set-DrsClusterGroup -Add cannot populate an empty group before
                 # PowerCLI 12.1.0, so populate it through the raw vSphere API
@@ -583,13 +586,15 @@ try {
         if (-not $rule.Enabled) {
             Write-Log "Existing rule '$ruleName' is DISABLED; it will not enforce placement until re-enabled." "WARN"
         }
-        if ($rule.VMGroupName -and $rule.VMGroupName -ne $vmGroupName) {
-            Write-Log "Existing rule '$ruleName' references VM group '$($rule.VMGroupName)', not '$vmGroupName'." "WARN"
+        # Get-DrsVMHostRule returns VMGroup and VMHostGroup objects and a Type value.
+        # It has no VMGroupName, AffineHostGroupName, or Mandatory property.
+        if ($rule.VMGroup -and $rule.VMGroup.Name -ne $vmGroupName) {
+            Write-Log "Existing rule '$ruleName' references VM group '$($rule.VMGroup.Name)', not '$vmGroupName'." "WARN"
         }
-        if ($rule.AffineHostGroupName -and $rule.AffineHostGroupName -ne $hostGroupName) {
-            Write-Log "Existing rule '$ruleName' references host group '$($rule.AffineHostGroupName)', not '$hostGroupName'." "WARN"
+        if ($rule.VMHostGroup -and $rule.VMHostGroup.Name -ne $hostGroupName) {
+            Write-Log "Existing rule '$ruleName' references host group '$($rule.VMHostGroup.Name)', not '$hostGroupName'." "WARN"
         }
-        if (($rule.PSObject.Properties.Name -contains "Mandatory") -and (-not $rule.Mandatory)) {
+        if ($rule.Type -and "$($rule.Type)" -ne 'MustRunOn') {
             Write-Log "Existing rule '$ruleName' is preferential (ShouldRunOn), not required (MustRunOn)." "WARN"
         }
     } else {
