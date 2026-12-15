@@ -250,72 +250,14 @@ fail the rule set.
 
 ## Version History
 
-**1.2**
-- **F1**: Rule sets. Each site has a `Rules` list in place of its single `Hosts` list,
-  and the global `$baseVmNames` list is removed. Each rule set has its own `Name`,
-  `Hosts`, and `VMs`, and gets its own host group, VM group, and rule. Rule sets can be
-  in different clusters or the same cluster.
-- **F2**: New object names `<prefix><rule set name>_HostGroup`, `_VMGroup`, and
-  `_MustRunOn`, with the prefix set once in `$namePrefix`. Objects from 1.1 with the
-  old fixed names are not touched (see [Upgrading From 1.1](#upgrading-from-11)).
-- **F3**: Config check before the PowerCLI import (see [Config Check](#config-check)).
-- **F4**: A host or VM listed twice in the same rule set is removed with a `WARN`
-  instead of causing an error.
-- **F5**: One connection, one host query, and one VM query per run, shared by all rule
-  sets. The per-rule-set work is in one function, `Invoke-RuleSet`.
-- **F6**: A VM that is not in its rule set's cluster is skipped with a `WARN`. The
-  cluster's hosts come from the host list already fetched, with no extra vCenter call.
-- **F7**: The DRS write calls (`New-DrsClusterGroup`, `Set-DrsClusterGroup`,
-  `New-DrsVMHostRule`) use `-ErrorAction Stop`. In 1.1 a failure in one of these calls
-  did not stop the script, so the run could still report success. In 1.2 it marks the
-  rule set as failed. This changes 1.1 behavior.
-- **F8**: Fixed the idempotent add from 1.1 F1. **It did not work in 1.1**: it compared
-  group members (objects) to Id strings, which never match, so every re-run passed all
-  hosts and VMs to `-Add` again. It now compares Id strings on both sides. A group that
-  reports no members now counts as empty, so the 1.1 F2 empty-group path runs.
-- **F9**: Fixed the drift checks from 1.1 F5. **Three of the four checks did not work in
-  1.1**: they read properties that `Get-DrsVMHostRule` does not return, so the wrong
-  VM group, wrong host group, and wrong rule type warnings could never appear. Only the
-  disabled-rule warning worked. The rule-type warning now prints the rule's real type.
-  Drift is still a `WARN` only.
-- **F10**: Each rule set runs in its own try/catch. If any rule set fails, one summary
-  error goes to the existing catch block and force evaluation, which are unchanged.
-- **F11**: Summary block at the end of the log, one line per rule set, plus the total
-  run time.
-- **F12**: The Test operation adds `" - testing recovery"` to each rule set's VM names.
-- **F13**: The "Output directory" verbose line now logs `$env:ZertoOutputDir` (it was
-  blank in 1.1). `Set-PowerCLIConfiguration` now sets `-DefaultVIServerMode Single` so
-  the "multiple default servers" prompt cannot hang a run.
-- **F14**: Fixed the exit code after an error. **This did not work in 1.1 for any error
-  before or during the vCenter connection** (no matching site, a PowerCLI import
-  failure, or a failed connect such as a wrong password). The catch block's cleanup
-  `Disconnect-VIServer` threw a new error when no session was open, so the script ended
-  before the force evaluation: the force settings were ignored, `Exiting 1.` was never
-  logged, and Zerto could see success. In 1.2 the same problem would also have hit
-  every config check failure and every run with a failed rule set. The cleanup line,
-  and the success-path disconnect from 1.1 F3, are now wrapped in try/catch. The force
-  logic is unchanged.
+- **1.2**: Several rule sets per site, a config check before the PowerCLI import, and
+  fixes for 1.1 features that did not work (the idempotent add, the drift checks, and
+  the exit code after an error).
+- **1.1**: Idempotent group adds, safe handling of empty VM groups, a best-effort
+  disconnect, and logging straight to `$env:ZertoOutputDir`.
+- **1.0**: Initial version.
 
-**1.1**
-- **F1**: Idempotent group membership adds: only members not already in a group are
-  passed to `-Add`.
-- **F2**: Async-safe, version-independent empty-VM-group create/populate via the raw
-  vSphere API (waits for the reconfigure task to commit before the rule is created).
-- **F3**: Best-effort success-path `Disconnect-VIServer`, so a cleanup error can no
-  longer flip a successful run into a reported failure.
-- **F4**: VM inventory fetched once instead of once per configured VM name.
-- **F5**: `WARN` on existing-rule drift (disabled / wrong groups / wrong type); no
-  auto-reconcile.
-- **F6**: Test-mode VM name list is always an array.
-- **F7**: The write-access probe and directory fallbacks were **removed**: the
-  `New-Item`/`Remove-Item` probe gives a false negative on the appliance (it fails in the
-  output directory even though `Out-File -Append` there succeeds). The log is now written
-  directly to `$env:ZertoOutputDir`, with no probe and no
-  `$env:ZertoWorkingDir`/script-folder/temp fallback.
-
-See the `SCRIPT VERSION AND CHANGE LOG` block at the top of the script for full detail.
-
-**1.0**: Initial version.
+See [CHANGELOG.md](CHANGELOG.md) for every change, listed by F-number.
 
 ## Disclaimer
 
