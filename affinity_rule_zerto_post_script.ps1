@@ -3,36 +3,45 @@
 # =============================================================================
 # OVERVIEW
 # -----------------------------------------------------------------------------
-# This is a Zerto post-recovery script (PowerShell Core) that pins one or more
-# protected VMs to a specific set of ESXi hosts at the recovery site by creating
-# a vSphere DRS VM-to-Host affinity rule. After a failover or move, it ensures
-# the recovered VMs run only on the hosts you designate.
+# This is a Zerto post-recovery script (PowerShell Core) that pins protected VMs
+# to chosen ESXi hosts at the recovery site by creating vSphere DRS VM-to-Host
+# affinity rules. After a failover or move, it makes sure the recovered VMs run
+# only on the hosts you choose.
 #
-# To do this, the script creates three vSphere DRS objects in the recovery
-# cluster:
+# Each site has one or more RULE SETS. A rule set is a named list of VMs plus
+# the list of hosts those VMs must run on. Rule sets can be in different DRS
+# clusters or in the same cluster. For each rule set, the script creates three
+# vSphere DRS objects in the cluster that holds the rule set's hosts:
 #
-#   1. A host DRS group containing the designated host(s).
-#   2. A VM DRS group containing the protected VM(s).
+#   1. A host DRS group containing the rule set's host(s).
+#   2. A VM DRS group containing the rule set's VM(s).
 #   3. A "MustRunOn" VM-to-Host rule binding the VM group to the host group,
 #      confining the VMs to that set of hosts (and no hosts outside it).
-# 
-# All three carry a "Zerto_Created_" name prefix so they are easy to identify.
+#
+# The objects are named <prefix><rule set name>_HostGroup, _VMGroup, and
+# _MustRunOn. The default prefix is "Zerto_Created_", so a rule set named "Prod"
+# gets Zerto_Created_Prod_HostGroup, Zerto_Created_Prod_VMGroup, and
+# Zerto_Created_Prod_MustRunOn. This makes them easy to identify.
 # The script is built for a two-site, bidirectional setup. The SAME file is
 # deployed to BOTH ZVMs; at run time it detects which site it is recovering into
-# and applies that site's vCenter, credentials, and hosts automatically. This
+# and applies that site's vCenter, credentials, and rule sets automatically. This
 # supports moving workloads from Site A to Site B and, later, back again,
 # without maintaining two separate scripts.
 # The script is idempotent and safe to run repeatedly: existing groups and rules
 # are reused and added to rather than duplicated.
-# 
+# If one rule set fails, the script logs the error and goes on with the next
+# rule set. At the end it reports the run as failed (see SCRIPT EXIT CODES).
+#
 # HOW TO USE
 # -----------------------------------------------------------------------------
 # 1. Edit the CONFIGURATION section below:
 #      - $sites: one entry per vCenter/site (name, vCenter IP, credentials, and
-#        the host(s) to pin to). The VCenterIP MUST match the value Zerto reports
+#        the site's rule sets). The VCenterIP MUST match the value Zerto reports
 #        in $env:ZertoHypervisorManagerIP for that site.
-#      - $baseVmNames: the VM(s) to pin (names are assumed identical at both
-#        sites).
+#      - Rules (inside each site): one entry per rule set, each with a Name, the
+#        Hosts to pin to, and the VMs to pin. A VM can be in only one rule set
+#        per site. VM names are assumed identical at both sites.
+#      - $namePrefix: the prefix for the DRS object names.
 #      - $ForceContinueOnError: whether an error should fail the recovery.
 # 2. Upload the script to the ZVM Appliance Recovery Script repository and copy
 #    its path (see the Zerto "Manage Recovery Scripts" screen).
@@ -44,15 +53,17 @@
 # -----------------------------------------------------------------------------
 #   - PowerShell Core - installed on the Linux-based ZVM Appliance by default.
 #   - VMware PowerCLI - available on the appliance.
-#   - DRS enabled on the recovery cluster (VM-to-Host rules require DRS).
-#   - All hosts listed for a site must belong to the same DRS cluster.
+#   - DRS enabled on each cluster that holds a rule set's hosts (VM-to-Host
+#     rules require DRS).
+#   - All hosts in one rule set must belong to the same DRS cluster. Different
+#     rule sets may use different clusters.
 # OPERATION BEHAVIOR (driven by $env:ZertoOperation)
 # -----------------------------------------------------------------------------
-#   FailoverBeforeCommit (Failover Live) - runs; creates the rule, updates group membership.
-#   MoveBeforeCommit     (Move)          - runs; creates the rule, updates group membership.
+#   FailoverBeforeCommit (Failover Live) - runs; creates the rules, updates group membership.
+#   MoveBeforeCommit     (Move)          - runs; creates the rules, updates group membership.
 #   Test                 (Failover Test) - runs, but appends " - testing
-#                                          recovery" to each VM name to target
-#                                          the test VMs.
+#                                          recovery" to each VM name in every
+#                                          rule set to target the test VMs.
 #   Any other value                      - NO ACTION; exits cleanly (0) before
 #                                          connecting. This covers failover
 #                                          rollback, move rollback, test
@@ -62,7 +73,8 @@
 # SCRIPT EXIT CODES
 # -----------------------------------------------------------------------------
 #   0 = success, or a no-action operation (e.g. rollback).
-#   1 = an error occurred and force-continue was not enabled.
+#   1 = an error occurred and force-continue was not enabled. This includes a
+#       config check failure and a run where one or more rule sets failed.
 # On error the behavior is governed by $ForceContinueOnError combined with
 # Zerto's $env:ZertoForce (see the CONFIGURATION and catch sections).
 # LOGGING
@@ -70,9 +82,69 @@
 # INFO, WARN, and ERROR lines go to the log file via a plain Out-File -Append (not
 # guarded, so it can throw on a bad path); the catch block keeps one guarded write for
 # the exception diagnostics. VERBOSE lines are written (to both file and screen) only
-# when -Verbose is supplied.
+# when -Verbose is supplied. Log lines for one rule set start with [<rule set name>].
+# After the last rule set, a summary block lists one line per rule set.
 # SCRIPT VERSION AND CHANGE LOG
 # -----------------------------------------------------------------------------
+# 1.2
+#   F1  Rule sets. Each site now has a Rules list in place of its single Hosts
+#       list, and the global $baseVmNames list is removed. Each rule set has its
+#       own Name, Hosts, and VMs, and gets its own host group, VM group, and
+#       rule. Rule sets can be in different DRS clusters or in the same cluster.
+#       The cluster is still worked out from each rule set's hosts.
+#   F2  New object names: <prefix><rule set name>_HostGroup, _VMGroup, and
+#       _MustRunOn. The prefix ("Zerto_Created_" by default) is set once in
+#       $namePrefix in the CONFIGURATION section. Objects from 1.1 with the old
+#       fixed names (Zerto_Created_VMGroup, Zerto_Created_HostGroup,
+#       Zerto_Created_MustRunOn) are not touched. Remove them by hand.
+#   F3  Config check before the PowerCLI import, for the selected site only. The
+#       run stops with a clear message if the site has no rule sets; a rule set
+#       has no Name, no Hosts, or no VMs; a Name has characters other than
+#       letters, digits, dash, or underscore; two rule sets share a Name
+#       (ignoring case); or one VM is listed in two rule sets (ignoring case,
+#       checked on the names before the Test suffix is added).
+#   F4  A host or VM listed twice in the same rule set is not an error. The
+#       extra copy is removed (ignoring case) and a WARN names the rule set and
+#       the duplicate.
+#   F5  The script connects once and fetches all hosts and all VMs once, then
+#       reuses both lists for every rule set. The per-rule-set work is in one
+#       function, Invoke-RuleSet. Steps 1 to 3 keep the 1.1 behavior (1.1 F1,
+#       F2, and F5, with the fixes in F8 and F9 below).
+#   F6  New check: a VM that is not in the same cluster as its rule set's hosts
+#       gets a WARN and is skipped, because vCenter would reject it. The
+#       cluster's host list is worked out from the host list fetched once, with
+#       no extra vCenter call.
+#   F7  The write calls inside a rule set (New-DrsClusterGroup,
+#       Set-DrsClusterGroup, New-DrsVMHostRule) now use -ErrorAction Stop. In
+#       1.1 a failure in one of these calls was reported by PowerShell but did
+#       not stop the script, so the run could still report success. In 1.2 such
+#       a failure marks the rule set as failed. This changes 1.1 behavior.
+#   F8  Fixed the idempotent add (1.1 F1). It did not work in 1.1: it compared
+#       group members (host and VM objects) to Id strings, which never match, so
+#       every re-run passed all hosts and VMs to -Add again. It now compares Id
+#       strings on both sides.
+#   F9  Fixed the drift checks on an existing rule (1.1 F5). Three of the four
+#       checks did not work in 1.1: they read VMGroupName, AffineHostGroupName,
+#       and Mandatory, which Get-DrsVMHostRule does not return, so they could
+#       never warn. They now read VMGroup.Name, VMHostGroup.Name, and Type. The
+#       disabled-rule check already worked. Drift is still a WARN only: it does
+#       not fail the rule set or change the exit code.
+#   F10 Each rule set runs in its own try/catch. A failed rule set is logged and
+#       recorded, and the script goes on with the next one. After the last rule
+#       set, if any failed, the script throws one summary error, and the
+#       existing catch block and force evaluation decide the exit code. The
+#       force logic is unchanged.
+#   F11 Summary block at the end of the log: one line per rule set with its
+#       name, cluster, hosts, VMs added, VMs already in the group, VMs skipped
+#       (missing, ambiguous, or in the wrong cluster), and result, plus the
+#       total run time.
+#   F12 The Test operation adds the " - testing recovery" suffix to each rule
+#       set's VM names. The result stays an array (as in 1.1 F6).
+#   F13 Small fixes: the "Output directory" verbose line logged $OutputPath,
+#       which was removed in 1.1 F7, so it printed blank. It now logs
+#       $env:ZertoOutputDir. Set-PowerCLIConfiguration now also sets
+#       -DefaultVIServerMode Single so the "multiple default servers" prompt
+#       can never hang a non-interactive run.
 # 1.1
 #   F1  Host and VM group membership adds are now idempotent: only members not
 #       already in the group are passed to -Add. This hardens re-runs against
@@ -118,7 +190,7 @@ param()
 #  CONFIGURATION - EDIT THESE VALUES FOR YOUR ENVIRONMENT
 # =============================================================================
 
-# --- SITES ---
+# --- SITES AND RULE SETS ---
 # Define one entry per vCenter/site. At run time the script selects the matching
 # site by comparing $env:ZertoHypervisorManagerIP (the vCenter the current
 # operation is recovering INTO) against each site's VCenterIP. This lets the SAME
@@ -127,24 +199,58 @@ param()
 # Each site is configured independently with its own values. This template ships
 # with per-site placeholders (<site_a_*> and <site_b_*>); fill in real values
 # locally before running.
-# Field reference:
+# Field reference (site):
 #   Name      - friendly label used only in logging.
 #   VCenterIP - MUST exactly match the hypervisor manager IP Zerto reports for
 #               the site (verify against the verbose log if unsure).
 #   VCUser    - vCenter account used to create the DRS objects.
 #   VCPw      - password for that account.
-#   Hosts     - ESXi host(s) the VM(s) must run on at this site, one per line; add
-#               more as needed. All hosts for a site must be in the same DRS cluster.
+#   Rules     - the site's rule sets, one @{ ... } block per rule set. Add more
+#               blocks as needed.
+# Field reference (rule set):
+#   Name  - short label for the rule set, for example Prod or SQL. Use only
+#           letters, digits, dash (-), and underscore (_). It is part of the DRS
+#           object names and appears in the log. Each Name must be unique within
+#           a site (ignoring case).
+#   Hosts - ESXi host(s) the rule set's VMs must run on, one per line. All hosts
+#           in one rule set must be in the same DRS cluster (a vSphere limit).
+#           Different rule sets may use different clusters, and a host may be in
+#           more than one rule set.
+#   VMs   - the VM(s) this rule set pins, one per line. A VM keeps its name
+#           across a Move or Failover, so list the same names at both sites. A VM
+#           can be in only one rule set per site, because two MustRunOn rules on
+#           one VM would conflict.
+# List one value in quotes per line (no commas).
 $sites = @(
     @{
         Name      = "<site_a_name>"
         VCenterIP = "<site_a_vc_ip>"
         VCUser    = "<site_a_vc_username>"
         VCPw      = "<site_a_vc_password>"
-        Hosts     = @(
-            "<site_a_esxi_host_01>"
-            "<site_a_esxi_host_02>"
-            # "<site_a_esxi_host_03>"   # add more hosts as needed, one per line
+        Rules     = @(
+            @{
+                Name  = "<site_a_rule_01_name>"
+                Hosts = @(
+                    "<site_a_rule_01_esxi_host_01>"
+                    "<site_a_rule_01_esxi_host_02>"
+                    # add more hosts as needed, one per line
+                )
+                VMs   = @(
+                    "<vm_name_01>"
+                    "<vm_name_02>"
+                    # add more VMs as needed, one per line
+                )
+            }
+            @{
+                Name  = "<site_a_rule_02_name>"
+                Hosts = @(
+                    "<site_a_rule_02_esxi_host_01>"
+                )
+                VMs   = @(
+                    "<vm_name_03>"
+                )
+            }
+            # add more rule sets as needed, one @{ ... } block each
         )
     }
     @{
@@ -152,26 +258,42 @@ $sites = @(
         VCenterIP = "<site_b_vc_ip>"
         VCUser    = "<site_b_vc_username>"
         VCPw      = "<site_b_vc_password>"
-        Hosts     = @(
-            "<site_b_esxi_host_01>"
-            "<site_b_esxi_host_02>"
-            # "<site_b_esxi_host_03>"   # add more hosts as needed, one per line
+        Rules     = @(
+            @{
+                Name  = "<site_b_rule_01_name>"
+                Hosts = @(
+                    "<site_b_rule_01_esxi_host_01>"
+                    "<site_b_rule_01_esxi_host_02>"
+                    # add more hosts as needed, one per line
+                )
+                VMs   = @(
+                    "<vm_name_01>"
+                    "<vm_name_02>"
+                    # add more VMs as needed, one per line
+                )
+            }
+            @{
+                Name  = "<site_b_rule_02_name>"
+                Hosts = @(
+                    "<site_b_rule_02_esxi_host_01>"
+                )
+                VMs   = @(
+                    "<vm_name_03>"
+                )
+            }
+            # add more rule sets as needed, one @{ ... } block each
         )
     }
 )
 
-
-# --- VMS TO PIN ---
-# A single shared list of VM(s) to include in the rule. The same names apply to
-# both sites because a VM keeps its name across a Move or Failover. List one VM in
-# quotes per line (no commas), and add more as needed; all listed VMs share the
-# single rule. This template uses <vm_name_*> placeholders; fill in real values
-# locally.
-$baseVmNames  = @(
-    "<vm_name_01>"
-    "<vm_name_02>"
-    # "<vm_name_03>"   # add more VMs as needed, one per line
-)
+# --- DRS OBJECT NAME PREFIX ---
+# Each rule set's DRS objects are named <prefix><rule set Name>_HostGroup,
+# <prefix><rule set Name>_VMGroup, and <prefix><rule set Name>_MustRunOn. Use the
+# same prefix on both sites' ZVMs. If you change the prefix, objects created
+# under an earlier prefix are not touched: the next run creates a new set under
+# the new prefix, and the old objects stay in vCenter until you remove them by
+# hand.
+$namePrefix = "Zerto_Created_"
 
 # --- BEHAVIOR OPTIONS ---
 # $ForceContinueOnError controls what happens if the script hits an error.
@@ -186,9 +308,13 @@ $baseVmNames  = @(
 # Set this to $true to always force-continue regardless of the VPG's ZertoForce.
 $ForceContinueOnError = $false
 
-# NOTE: The selected site's vCenter, credentials, and hosts (and the derived
-# group/rule names) are resolved at run time in the "SELECT THE SITE" section,
-# once the operation check has confirmed this is a run phase.
+# NOTE: The selected site's vCenter, credentials, and rule sets (and the derived
+# group/rule names) are resolved at run time in the "SELECT THE SITE" and "CHECK
+# THE SITE CONFIGURATION" sections, once the operation check has confirmed this
+# is a run phase.
+
+# Run start time, used for the total run time in the summary block.
+$scriptStart = Get-Date
 
 # =============================================================================
 #  OUTPUT LOCATION
@@ -257,6 +383,31 @@ function Write-Log {
 }
 
 # =============================================================================
+#  HELPER: REMOVE DUPLICATE NAMES INSIDE ONE RULE SET
+# =============================================================================
+# Returns the names with any repeat removed (ignoring case; the first spelling is
+# kept) and logs a WARN for each repeat. Used for a rule set's Hosts and VMs
+# during the config check. A duplicate inside one rule set is harmless, so it is
+# not an error.
+function Select-UniqueName {
+    param(
+        [string[]]$Names,
+        [string]$RuleSetLabel,
+        [string]$Kind
+    )
+    $seen   = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $unique = @()
+    foreach ($n in $Names) {
+        if ($seen.Add($n)) {
+            $unique += $n
+        } else {
+            Write-Log "Rule set $RuleSetLabel lists $Kind '$n' more than once; the extra copy is removed." "WARN"
+        }
+    }
+    return $unique
+}
+
+# =============================================================================
 #  HELPERS: DRS VM GROUP RECONFIGURE VIA RAW vSPHERE API
 # =============================================================================
 # New-DrsClusterGroup cannot create an empty VM group, and (before PowerCLI
@@ -303,11 +454,258 @@ function Invoke-ClusterReconfigAndWait {
     }
 }
 
+# =============================================================================
+#  RULE SET WORK: HOSTS, CLUSTER, VMS, THEN STEPS 1 TO 3
+# =============================================================================
+# Invoke-RuleSet does all the work for one rule set, in this order: resolve the
+# hosts, find the single cluster, check DRS is enabled, resolve the VMs (skipping
+# any VM in the wrong cluster), then Step 1 (host group), Step 2 (VM group), and
+# Step 3 (rule). It throws on any error that should fail the rule set; the
+# caller catches it and goes on with the next rule set.
+# $AllHosts and $AllVms are the inventory lists fetched once for the whole run.
+# $Result is the rule set's summary record. The caller creates it before the
+# call, so the summary still shows what was learned if this function throws.
+function Invoke-RuleSet {
+    param(
+        $RuleSet,
+        $AllHosts,
+        $AllVms,
+        $Result
+    )
+
+    $hostNames     = @($RuleSet.Hosts)
+    $vmNames       = @($RuleSet.VMs)
+    $hostGroupName = $RuleSet.HostGroupName
+    $vmGroupName   = $RuleSet.VmGroupName
+    $ruleName      = $RuleSet.RuleName
+    $tag           = "[$($RuleSet.Name)]"
+
+    # --- RESOLVE THE RULE SET'S HOSTS ---
+    # Exact-match filtering against the host list fetched once, so host names
+    # containing PowerCLI wildcard characters ([ ] * ?) are matched literally.
+    # Every host must resolve and they must share one DRS cluster, since a DRS
+    # host group and its VM-to-Host rule live within a single cluster.
+    Write-Log "$tag Resolving $($hostNames.Count) configured host(s)..." "VERBOSE"
+    $vmhosts = @()
+    foreach ($hn in $hostNames) {
+        Write-Log "$tag Resolving host '$hn'..." "VERBOSE"
+        $matchedHosts = @($AllHosts | Where-Object { $_.Name -eq $hn })
+        if ($matchedHosts.Count -eq 0) {
+            throw "Host '$hn' was not found on vCenter '$strVCenterIP'."
+        }
+        if ($matchedHosts.Count -gt 1) {
+            throw "Host name '$hn' is ambiguous: $($matchedHosts.Count) hosts matched."
+        }
+        $vmhosts += $matchedHosts[0]
+        Write-Log "$tag Host resolved: $($matchedHosts[0].Name) (State: $($matchedHosts[0].ConnectionState), Power: $($matchedHosts[0].PowerState))" "VERBOSE"
+    }
+
+    # --- DETERMINE THE CLUSTER (ALL HOSTS IN THE RULE SET MUST SHARE ONE) ---
+    Write-Log "$tag Locating cluster for the resolved host(s)..." "VERBOSE"
+    $clusters = @($vmhosts | ForEach-Object { Get-Cluster -VMHost $_ -ErrorAction SilentlyContinue } | Sort-Object -Property Id -Unique)
+    if ($clusters.Count -eq 0) {
+        throw "None of the hosts in rule set '$($RuleSet.Name)' are part of a DRS cluster. VM-to-Host affinity rules require the hosts to be in a cluster."
+    }
+    if ($clusters.Count -gt 1) {
+        throw "Hosts in rule set '$($RuleSet.Name)' span multiple clusters ($($clusters.Name -join ', ')). All hosts in one rule set must be in the same DRS cluster."
+    }
+    $cluster = $clusters[0]
+    $Result.Cluster = $cluster.Name
+    Write-Log "$tag Host(s): $($vmhosts.Name -join ', ')"
+    Write-Log "$tag Cluster: $($cluster.Name)"
+    Write-Log "$tag Cluster DRS enabled: $($cluster.DrsEnabled), DRS mode: $($cluster.DrsAutomationLevel)" "VERBOSE"
+
+    # --- VERIFY DRS IS ENABLED (REQUIRED FOR DRS GROUPS AND VM-TO-HOST RULES) ---
+    if (-not $cluster.DrsEnabled) {
+        throw "DRS is not enabled on cluster '$($cluster.Name)'. VM-to-Host affinity rules require DRS."
+    }
+
+    # --- WORK OUT WHICH HOSTS ARE IN THE CLUSTER (NO EXTRA VCENTER CALL) ---
+    # Use the host list fetched once: a host in a cluster has that cluster as its
+    # parent. Safety check: every host of this rule set is in the cluster, so each
+    # must show up in that list. If one does not, the parent data cannot be
+    # trusted here, so the VM cluster check is skipped with a WARN. vCenter then
+    # rejects any VM outside the cluster, which fails the rule set.
+    $clusterHostIds   = @($AllHosts | Where-Object { $_.ParentId -eq $cluster.Id } | ForEach-Object { $_.Id })
+    $ruleHostsMissing = @($vmhosts | Where-Object { $clusterHostIds -notcontains $_.Id })
+    $checkVmCluster   = ($ruleHostsMissing.Count -eq 0)
+    if ($checkVmCluster) {
+        Write-Log "$tag Cluster '$($cluster.Name)' has $($clusterHostIds.Count) host(s) in the inventory." "VERBOSE"
+    } else {
+        Write-Log "$tag Could not work out the hosts of cluster '$($cluster.Name)' from the host inventory; the VM cluster check is skipped for this rule set." "WARN"
+    }
+
+    # --- LOOK UP THE VM(S) (NON-FATAL: CONTINUE EVEN IF SOME ARE MISSING) ---
+    # Exact-match each requested name against the VM list fetched once. This
+    # keeps names with wildcard characters literal and avoids accidentally
+    # matching multiple VMs via a wildcard in the name.
+    $foundVms = @()
+    $skipped  = 0
+    foreach ($name in $vmNames) {
+        Write-Log "$tag Looking up VM '$name'..." "VERBOSE"
+        $vmMatches = @($AllVms | Where-Object { $_.Name -eq $name })
+        if ($vmMatches.Count -eq 1) {
+            $f = $vmMatches[0]
+            $vmHostName = @($AllHosts | Where-Object { $_.Id -eq $f.VMHostId } | ForEach-Object { $_.Name }) -join ', '
+            if (-not $vmHostName) { $vmHostName = "unknown" }
+            if ($checkVmCluster) {
+                if ([string]::IsNullOrEmpty($f.VMHostId)) {
+                    # Cannot tell where the VM runs, so do not skip it here.
+                    # vCenter rejects it if it is in the wrong cluster.
+                    Write-Log "$tag Could not read the host of VM '$name'; the cluster check is skipped for this VM." "WARN"
+                } elseif ($clusterHostIds -notcontains $f.VMHostId) {
+                    Write-Log "$tag VM '$name' is on host '$vmHostName', which is not in cluster '$($cluster.Name)' - skipping it, because vCenter would reject it." "WARN"
+                    $skipped++
+                    continue
+                }
+            }
+            $foundVms += $f
+            Write-Log "$tag VM found: $($f.Name) (Power: $($f.PowerState), Host: $vmHostName, CPU: $($f.NumCpu), MemGB: $($f.MemoryGB))" "VERBOSE"
+        } elseif ($vmMatches.Count -gt 1) {
+            Write-Log "$tag VM name '$name' is ambiguous ($($vmMatches.Count) matches) - skipping to avoid pinning the wrong VM." "WARN"
+            $skipped++
+        } else {
+            Write-Log "$tag VM '$name' NOT found - it will not be added to the group." "WARN"
+            $skipped++
+        }
+    }
+    $Result.Skipped = $skipped
+    Write-Log "$tag VMs resolved: $($foundVms.Count) of $($vmNames.Count) requested."
+
+    # --- STEP 1: HOST DRS GROUP (CREATED OR UPDATED) ---
+    Write-Log "$tag Checking for existing host group '$hostGroupName'..." "VERBOSE"
+    $hostGroup = Get-DrsClusterGroup -Cluster $cluster -Name $hostGroupName -ErrorAction SilentlyContinue
+    if ($hostGroup) {
+        # Member holds host objects, not Id strings, so collect their Ids first.
+        # Comparing a host object to an Id string never matches.
+        $existingHostIds = @($hostGroup.Member | ForEach-Object { $_.Id })
+        Write-Log "$tag Host group '$hostGroupName' already exists (members: $($existingHostIds.Count))." "VERBOSE"
+        # Idempotent add: only pass hosts that are not already members so a re-run
+        # does not re-add an existing member. That hardens against version-dependent
+        # behavior where re-adding an existing member can error on some PowerCLI or
+        # vCenter builds.
+        $hostsToAdd = @($vmhosts | Where-Object { $existingHostIds -notcontains $_.Id })
+        if ($hostsToAdd.Count -gt 0) {
+            Set-DrsClusterGroup -DrsClusterGroup $hostGroup -VMHost $hostsToAdd -Add -Confirm:$false -ErrorAction Stop | Out-Null
+            Write-Log "$tag Host(s) added to existing group '$hostGroupName': $($hostsToAdd.Name -join ', ')"
+        } else {
+            Write-Log "$tag All configured host(s) already members of '$hostGroupName'; nothing to add."
+        }
+    } else {
+        Write-Log "$tag Creating host group '$hostGroupName' with host(s): $($vmhosts.Name -join ', ')."
+        New-DrsClusterGroup -Cluster $cluster -Name $hostGroupName -VMHost $vmhosts -ErrorAction Stop | Out-Null
+        Write-Log "$tag Host group '$hostGroupName' created." "VERBOSE"
+    }
+
+    # --- STEP 2: VM DRS GROUP (CREATED EVEN IF NO VMS ARE PRESENT) ---
+    Write-Log "$tag Checking for existing VM group '$vmGroupName'..." "VERBOSE"
+    $vmGroup = Get-DrsClusterGroup -Cluster $cluster -Name $vmGroupName -ErrorAction SilentlyContinue
+    if ($vmGroup) {
+        # Member holds VM objects, not Id strings, so collect their Ids first.
+        $existingVmIds = @($vmGroup.Member | ForEach-Object { $_.Id })
+        Write-Log "$tag VM group '$vmGroupName' already exists (members: $($existingVmIds.Count))."
+        if ($foundVms.Count -gt 0) {
+            # Idempotent add: only consider VMs that are not already members.
+            $vmsToAdd = @($foundVms | Where-Object { $existingVmIds -notcontains $_.Id })
+            $Result.AlreadyInGroup = $foundVms.Count - $vmsToAdd.Count
+            if ($vmsToAdd.Count -eq 0) {
+                Write-Log "$tag All resolved VM(s) already members of '$vmGroupName'; nothing to add."
+            } elseif ($existingVmIds.Count -eq 0) {
+                # The group exists but is EMPTY (created earlier with no VMs).
+                # Set-DrsClusterGroup -Add cannot populate an empty group before
+                # PowerCLI 12.1.0, so populate it through the raw vSphere API
+                # instead. Correct on all PowerCLI versions (precautionary here,
+                # since the appliance runs 13.3.0).
+                Write-Log "$tag VM group '$vmGroupName' is empty; populating it via the vSphere API with $($vmsToAdd.Count) VM(s)."
+                $moRefs = @($vmsToAdd | ForEach-Object { $_.ExtensionData.MoRef })
+                $spec = New-ClusterVmGroupSpec -Name $vmGroupName -Operation "edit" -VmMoRefs $moRefs
+                $clusterView = Get-View -Id $cluster.Id
+                Invoke-ClusterReconfigAndWait -ClusterView $clusterView -Spec $spec -Description "Populate empty VM group '$vmGroupName'"
+                $Result.Added = $vmsToAdd.Count
+                Write-Log "$tag VM(s) added to group '$vmGroupName': $($vmsToAdd.Name -join ', ')" "VERBOSE"
+            } else {
+                # Group already has at least one member: Set-DrsClusterGroup -Add
+                # is safe here on all supported versions.
+                Write-Log "$tag Adding $($vmsToAdd.Count) VM(s) to existing VM group."
+                Set-DrsClusterGroup -DrsClusterGroup $vmGroup -VM $vmsToAdd -Add -Confirm:$false -ErrorAction Stop | Out-Null
+                $Result.Added = $vmsToAdd.Count
+                Write-Log "$tag VM(s) added to group '$vmGroupName': $($vmsToAdd.Name -join ', ')" "VERBOSE"
+            }
+        }
+    } else {
+        if ($foundVms.Count -gt 0) {
+            Write-Log "$tag Creating VM group '$vmGroupName' with $($foundVms.Count) VM(s)."
+            New-DrsClusterGroup -Cluster $cluster -Name $vmGroupName -VM $foundVms -ErrorAction Stop | Out-Null
+            $Result.Added = $foundVms.Count
+            Write-Log "$tag VM group '$vmGroupName' created with: $($foundVms.Name -join ', ')" "VERBOSE"
+        } else {
+            # New-DrsClusterGroup requires at least one VM, so when none of the
+            # target VMs exist yet we create an empty group via the vSphere API
+            # directly. The rule is still built so it applies once VMs appear.
+            Write-Log "$tag Creating empty VM group '$vmGroupName' (no target VMs present yet)."
+            Write-Log "$tag Building ClusterConfigSpecEx with empty ClusterVmGroup via vSphere API..." "VERBOSE"
+            $spec = New-ClusterVmGroupSpec -Name $vmGroupName -Operation "add"
+            Write-Log "$tag Retrieving cluster view (MoRef: $($cluster.Id))..." "VERBOSE"
+            $clusterView = Get-View -Id $cluster.Id
+            Write-Log "$tag Calling ReconfigureComputeResource_Task and waiting for it to commit..." "VERBOSE"
+            Invoke-ClusterReconfigAndWait -ClusterView $clusterView -Spec $spec -Description "Create empty VM group '$vmGroupName'"
+            # Refresh the reference now that the group exists.
+            $vmGroup = Get-DrsClusterGroup -Cluster $cluster -Name $vmGroupName -ErrorAction SilentlyContinue
+            if (-not $vmGroup) {
+                throw "Empty VM group '$vmGroupName' was reported created but could not be read back."
+            }
+            Write-Log "$tag Empty VM group '$vmGroupName' created." "VERBOSE"
+        }
+    }
+
+    # --- STEP 3: VM-TO-HOST AFFINITY RULE (CREATED IF MISSING) ---
+    # Type "MustRunOn" makes this a required rule: the VMs are confined to the
+    # host group and cannot run elsewhere. For a preferential rule that still
+    # allows other hosts, change -Type to ShouldRunOn.
+    Write-Log "$tag Checking for existing rule '$ruleName'..." "VERBOSE"
+    $rule = Get-DrsVMHostRule -Cluster $cluster -Name $ruleName -ErrorAction SilentlyContinue
+    if ($rule) {
+        Write-Log "$tag Rule '$ruleName' already exists, leaving it in place."
+        # Leaving an existing rule untouched is correct: it binds the VM and host
+        # groups BY NAME, and this script maintains those same-named groups, so
+        # membership changes flow through automatically. The rule is NOT
+        # auto-reconciled, but drift from the intended state is logged as a WARN so
+        # manual changes are visible. Drift never fails the rule set.
+        if (-not $rule.Enabled) {
+            Write-Log "$tag Existing rule '$ruleName' is DISABLED; it will not enforce placement until re-enabled." "WARN"
+        }
+        # Get-DrsVMHostRule returns VMGroup and VMHostGroup objects and a Type value.
+        # It has no VMGroupName, AffineHostGroupName, or Mandatory property.
+        if ($rule.VMGroup -and $rule.VMGroup.Name -ne $vmGroupName) {
+            Write-Log "$tag Existing rule '$ruleName' references VM group '$($rule.VMGroup.Name)', not '$vmGroupName'." "WARN"
+        }
+        if ($rule.VMHostGroup -and $rule.VMHostGroup.Name -ne $hostGroupName) {
+            Write-Log "$tag Existing rule '$ruleName' references host group '$($rule.VMHostGroup.Name)', not '$hostGroupName'." "WARN"
+        }
+        if ($rule.Type -and "$($rule.Type)" -ne 'MustRunOn') {
+            Write-Log "$tag Existing rule '$ruleName' is preferential (ShouldRunOn), not required (MustRunOn)." "WARN"
+        }
+    } else {
+        Write-Log "$tag Creating VM-to-Host rule '$ruleName' (must run on host group)."
+        New-DrsVMHostRule -Cluster $cluster -Name $ruleName `
+            -VMGroup $vmGroupName -VMHostGroup $hostGroupName `
+            -Type MustRunOn -ErrorAction Stop | Out-Null
+        Write-Log "$tag Rule '$ruleName' created (Type: MustRunOn)." "VERBOSE"
+    }
+
+    if ($foundVms.Count -gt 0) {
+        Write-Log "$tag Affinity rule configured: $($foundVms.Name -join ', ') must run on host(s): $($vmhosts.Name -join ', ')."
+    } else {
+        Write-Log "$tag Host group and rule in place; no target VM(s) resolved this run, so '$vmGroupName' is unchanged."
+    }
+    $Result.Result = "OK"
+}
+
 try {
     Write-Log "============================================================"
     Write-Log " Zerto Post-Recovery Script: Create VM-to-Host Affinity Rule"
     Write-Log " Started: $(Get-Date)"
-    Write-Log " Script version: 1.1"
+    Write-Log " Script version: 1.2"
     Write-Log "============================================================"
 
     # --- DETERMINE THE ZERTO OPERATION ---
@@ -317,8 +715,10 @@ try {
     }
     Write-Log "Zerto operation: $operation"
 
-    # Default to the base VM names. The Test operation appends a suffix below.
-    $vmNames = $baseVmNames
+    # Default to the configured VM names. The Test operation sets this flag, and
+    # the " - testing recovery" suffix is then added to each rule set's VM names
+    # in the CHECK THE SITE CONFIGURATION section.
+    $isTestRun = $false
 
     # STRICT ALLOWLIST: the script acts only on the three explicit run phases
     # below. EVERY other value - any rollback (failover, move, or test teardown),
@@ -336,8 +736,8 @@ try {
         }
         # Failover Test - run, but target the test-named VMs.
         "Test" {
-            $vmNames = @($baseVmNames | ForEach-Object { "$_ - testing recovery" })
-            Write-Log "Operation 'Test' (Failover Test): targeting VM name(s): $($vmNames -join ', ')." "VERBOSE"
+            $isTestRun = $true
+            Write-Log "Operation 'Test' (Failover Test): ' - testing recovery' will be added to each rule set's VM names." "VERBOSE"
         }
         # Any other value - NO ACTION. Explicitly covers FailoverRollback,
         # MoveRollback, test teardown, an empty/unset value, or anything
@@ -353,7 +753,7 @@ try {
     # --- SELECT THE SITE BASED ON THE RECOVERY TARGET VCENTER ---
     # $env:ZertoHypervisorManagerIP is the hypervisor manager (vCenter) this
     # operation is recovering INTO. Matching it against the configured sites lets
-    # the same script, on either ZVM, pick the correct vCenter and hosts.
+    # the same script, on either ZVM, pick the correct vCenter and rule sets.
     $hypervisorIP = $env:ZertoHypervisorManagerIP
     Write-Log "Recovery hypervisor manager IP (from Zerto): '$hypervisorIP'" "VERBOSE"
     if ([string]::IsNullOrEmpty($hypervisorIP)) {
@@ -373,27 +773,104 @@ try {
     $strVCenterIP = $site.VCenterIP
     $strVCUser    = $site.VCUser
     $strVCPw      = $site.VCPw
-    $hostNames    = @($site.Hosts)
-    Write-Log "Selected site: $($site.Name) (vCenter $strVCenterIP, host(s): $($hostNames -join ', '))"
-    if ($hostNames.Count -eq 0) {
-        throw "Site '$($site.Name)' has no hosts configured in its Hosts array."
+    Write-Log "Selected site: $($site.Name) (vCenter $strVCenterIP)"
+
+    # --- CHECK THE SITE CONFIGURATION (BEFORE THE POWERCLI IMPORT) ---
+    # Check the selected site's rule sets before any module import or vCenter
+    # connection, so a config mistake fails fast with a clear message. Only the
+    # selected site is checked. Every problem found is logged as an ERROR, then
+    # one error stops the run. A host or VM listed twice inside ONE rule set is
+    # not an error: the extra copy is removed with a WARN.
+    # Duplicate checks ignore case. The VM check runs on the configured names,
+    # before the Test suffix is added.
+    $configErrors   = @()
+    $ruleSets       = @()
+    $ruleSetConfigs = @($site.Rules | Where-Object { $null -ne $_ })
+    $nameOwner      = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)   # rule set Name -> rule set label
+    $vmOwner        = [hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)   # VM name -> rule set label
+    if ($ruleSetConfigs.Count -eq 0) {
+        $configErrors += "Site '$($site.Name)' has no rule sets in its Rules list."
     }
+    for ($i = 0; $i -lt $ruleSetConfigs.Count; $i++) {
+        $cfg   = $ruleSetConfigs[$i]
+        $label = "#$($i + 1)"
+        if ($cfg -isnot [System.Collections.IDictionary]) {
+            $configErrors += "Rule set $label is not a @{ ... } block."
+            continue
+        }
 
-    # --- DERIVED NAMES (FIXED; INDEPENDENT OF HOST/VM COUNT) ---
-    # Fixed names keep the created objects stable and easy to identify regardless
-    # of how many hosts or VMs are configured.
-    $vmGroupName   = "Zerto_Created_VMGroup"
-    $hostGroupName = "Zerto_Created_HostGroup"
-    $ruleName      = "Zerto_Created_MustRunOn"
+        # Name: required, limited characters, unique within the site.
+        $rsName = [string]$cfg.Name
+        if ([string]::IsNullOrWhiteSpace($rsName)) {
+            $configErrors += "Rule set $label has no Name."
+        } else {
+            $label = "$label ('$rsName')"
+            if ($rsName -cnotmatch '\A[A-Za-z0-9_-]+\z') {
+                $configErrors += "Rule set $label has a Name that is not allowed. Use only letters, digits, dash (-), and underscore (_)."
+            }
+            if ($nameOwner.ContainsKey($rsName)) {
+                $configErrors += "Rule sets $($nameOwner[$rsName]) and $label have the same Name. Each rule set Name must be unique within a site (ignoring case)."
+            } else {
+                $nameOwner[$rsName] = $label
+            }
+        }
 
-    Write-Log "Output directory:  $OutputPath" "VERBOSE"
+        # Hosts and VMs: at least one each. Blank entries are ignored, and a
+        # repeat inside this rule set is removed with a WARN.
+        $hostList = @($cfg.Hosts | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+        if ($hostList.Count -eq 0) {
+            $configErrors += "Rule set $label has no Hosts."
+        } else {
+            $hostList = @(Select-UniqueName -Names $hostList -RuleSetLabel $label -Kind "host")
+        }
+        $vmList = @($cfg.VMs | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+        if ($vmList.Count -eq 0) {
+            $configErrors += "Rule set $label has no VMs."
+        } else {
+            $vmList = @(Select-UniqueName -Names $vmList -RuleSetLabel $label -Kind "VM")
+        }
+
+        # A VM may be in only one rule set per site: two MustRunOn rules on one
+        # VM would conflict.
+        foreach ($vmName in $vmList) {
+            if ($vmOwner.ContainsKey($vmName)) {
+                $configErrors += "VM '$vmName' is listed in rule sets $($vmOwner[$vmName]) and $label. A VM can be in only one rule set per site, because two MustRunOn rules on one VM would conflict."
+            } else {
+                $vmOwner[$vmName] = $label
+            }
+        }
+
+        # Test operation: target the test-named VMs. Keep the result an array.
+        $targetVms = @($vmList)
+        if ($isTestRun) {
+            $targetVms = @($vmList | ForEach-Object { "$_ - testing recovery" })
+        }
+
+        $ruleSets += [pscustomobject]@{
+            Name          = $rsName
+            Hosts         = $hostList
+            VMs           = $targetVms
+            HostGroupName = "$namePrefix$($rsName)_HostGroup"
+            VmGroupName   = "$namePrefix$($rsName)_VMGroup"
+            RuleName      = "$namePrefix$($rsName)_MustRunOn"
+        }
+    }
+    if ($configErrors.Count -gt 0) {
+        foreach ($problem in $configErrors) {
+            Write-Log "Config problem: $problem" "ERROR"
+        }
+        throw "Configuration check failed for site '$($site.Name)' with $($configErrors.Count) problem(s); see the 'Config problem' lines above. Nothing was changed in vCenter."
+    }
+    Write-Log "Configuration check passed: $($ruleSets.Count) rule set(s): $($ruleSets.Name -join ', ')."
+
+    Write-Log "Output directory:  $env:ZertoOutputDir" "VERBOSE"
     Write-Log "Log file:          $OutputFile" "VERBOSE"
     Write-Log "Target vCenter:    $strVCenterIP" "VERBOSE"
-    Write-Log "Target VM(s):      $($vmNames -join ', ')" "VERBOSE"
-    Write-Log "Target host(s):    $($hostNames -join ', ')" "VERBOSE"
-    Write-Log "VM group name:     $vmGroupName" "VERBOSE"
-    Write-Log "Host group name:   $hostGroupName" "VERBOSE"
-    Write-Log "Rule name:         $ruleName" "VERBOSE"
+    foreach ($rs in $ruleSets) {
+        Write-Log "[$($rs.Name)] Target VM(s):   $($rs.VMs -join ', ')" "VERBOSE"
+        Write-Log "[$($rs.Name)] Target host(s): $($rs.Hosts -join ', ')" "VERBOSE"
+        Write-Log "[$($rs.Name)] Host group: $($rs.HostGroupName); VM group: $($rs.VmGroupName); rule: $($rs.RuleName)" "VERBOSE"
+    }
 
     # --- IMPORT POWERCLI ---
     # Import only VMware.VimAutomation.Core rather than the full VMware.PowerCLI
@@ -414,208 +891,83 @@ try {
     Write-Log "Module imported. Applying session-scoped PowerCLI configuration." "VERBOSE"
 
     # Scope = Session avoids writing to a (possibly read-only) user profile and
-    # keeps the change from persisting on the appliance. Ignoring invalid certs
-    # and declining CEIP prevents prompts that would hang a non-interactive run.
+    # keeps the change from persisting on the appliance. Ignoring invalid certs,
+    # declining CEIP, and using a single default server prevent prompts that would
+    # hang a non-interactive run.
     Set-PowerCLIConfiguration -Scope Session -InvalidCertificateAction Ignore `
-        -ParticipateInCEIP $false -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+        -ParticipateInCEIP $false -DefaultVIServerMode Single -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
 
     Write-Log "Connecting to vCenter '$strVCenterIP' as '$strVCUser'..." "VERBOSE"
     $viConn = Connect-VIServer -Server $strVCenterIP -Protocol https -User $strVCUser -Password $strVCPw -ErrorAction Stop
     Write-Log "Connected. Session: $($viConn.SessionId.Substring(0,8))... Version: $($viConn.Version) Build: $($viConn.Build)" "VERBOSE"
 
-    # --- RESOLVE ALL CONFIGURED HOSTS ---
-    # Resolve via Get-VMHost with exact-match filtering so host names containing
-    # PowerCLI wildcard characters ([ ] * ?) are matched literally. Every host
-    # must resolve and they must share one DRS cluster, since a DRS host group and
-    # its VM-to-Host rule live within a single cluster.
-    Write-Log "Resolving $($hostNames.Count) configured host(s)..." "VERBOSE"
-    $allHosts = Get-VMHost -ErrorAction Stop
-    $vmhosts = @()
-    foreach ($hn in $hostNames) {
-        Write-Log "Resolving host '$hn'..." "VERBOSE"
-        $matchedHosts = @($allHosts | Where-Object { $_.Name -eq $hn })
-        if ($matchedHosts.Count -eq 0) {
-            throw "Host '$hn' was not found on vCenter '$strVCenterIP'."
-        }
-        if ($matchedHosts.Count -gt 1) {
-            throw "Host name '$hn' is ambiguous: $($matchedHosts.Count) hosts matched."
-        }
-        $vmhosts += $matchedHosts[0]
-        Write-Log "Host resolved: $($matchedHosts[0].Name) (State: $($matchedHosts[0].ConnectionState), Power: $($matchedHosts[0].PowerState))" "VERBOSE"
-    }
-
-    # --- DETERMINE THE CLUSTER (ALL HOSTS MUST SHARE ONE) ---
-    Write-Log "Locating cluster for the resolved host(s)..." "VERBOSE"
-    $clusters = @($vmhosts | ForEach-Object { Get-Cluster -VMHost $_ -ErrorAction SilentlyContinue } | Sort-Object -Property Id -Unique)
-    if ($clusters.Count -eq 0) {
-        throw "None of the configured hosts are part of a DRS cluster. VM-to-Host affinity rules require the hosts to be in a cluster."
-    }
-    if ($clusters.Count -gt 1) {
-        throw "Configured hosts span multiple clusters ($($clusters.Name -join ', ')). All hosts for one rule must be in the same DRS cluster."
-    }
-    $cluster = $clusters[0]
-    Write-Log "Host(s): $($vmhosts.Name -join ', ')"
-    Write-Log "Cluster: $($cluster.Name)"
-    Write-Log "Cluster DRS enabled: $($cluster.DrsEnabled), DRS mode: $($cluster.DrsAutomationLevel)" "VERBOSE"
-
-    # --- VERIFY DRS IS ENABLED (REQUIRED FOR DRS GROUPS AND VM-TO-HOST RULES) ---
-    if (-not $cluster.DrsEnabled) {
-        throw "DRS is not enabled on cluster '$($cluster.Name)'. VM-to-Host affinity rules require DRS."
-    }
-
-    # --- LOOK UP THE VM(S) (NON-FATAL: CONTINUE EVEN IF SOME ARE MISSING) ---
-    # Fetch the full VM inventory ONCE, then exact-match each requested name
-    # against it. Exact-match filtering keeps names with wildcard characters
-    # literal and avoids accidentally matching multiple VMs via a wildcard in the
-    # name. Fetching once (rather than calling Get-VM per name) avoids repeated
-    # full-inventory enumerations on large vCenters, mirroring host resolution.
+    # --- FETCH THE HOST AND VM INVENTORY ONCE ---
+    # Every rule set reuses these two lists, so a run makes one host query and one
+    # VM query no matter how many rule sets there are. This matters on large
+    # vCenters and with the appliance pod's CPU limit.
+    Write-Log "Retrieving host inventory..." "VERBOSE"
+    $allHosts = @(Get-VMHost -ErrorAction Stop)
+    Write-Log "Inventory returned $($allHosts.Count) host(s)." "VERBOSE"
     Write-Log "Retrieving VM inventory..." "VERBOSE"
     $allVms = @(Get-VM -ErrorAction SilentlyContinue)
     Write-Log "Inventory returned $($allVms.Count) VM(s)." "VERBOSE"
-    $foundVms = @()
-    foreach ($name in $vmNames) {
-        Write-Log "Looking up VM '$name'..." "VERBOSE"
-        $vmMatches = @($allVms | Where-Object { $_.Name -eq $name })
-        if ($vmMatches.Count -eq 1) {
-            $foundVms += $vmMatches[0]
-            $f = $vmMatches[0]
-            Write-Log "VM found: $($f.Name) (Power: $($f.PowerState), Host: $($f.VMHost.Name), CPU: $($f.NumCpu), MemGB: $($f.MemoryGB))" "VERBOSE"
-        } elseif ($vmMatches.Count -gt 1) {
-            Write-Log "VM name '$name' is ambiguous ($($vmMatches.Count) matches) - skipping to avoid pinning the wrong VM." "WARN"
+
+    # --- RUN EACH RULE SET ---
+    # Each rule set has its own try/catch: a failure is logged and recorded, and
+    # the next rule set still runs. The summary record is created here, before
+    # the call, so it keeps what was learned even if Invoke-RuleSet throws.
+    $results = @()
+    foreach ($rs in $ruleSets) {
+        $result = [pscustomobject]@{
+            Name           = $rs.Name
+            Cluster        = "(unknown)"
+            Hosts          = ($rs.Hosts -join ', ')
+            Added          = 0
+            AlreadyInGroup = 0
+            Skipped        = 0
+            Result         = "FAILED"
+            Error          = ""
+        }
+        $results += $result
+        Write-Log "------------------------------------------------------------"
+        Write-Log "[$($rs.Name)] Rule set started."
+        try {
+            Invoke-RuleSet -RuleSet $rs -AllHosts $allHosts -AllVms $allVms -Result $result
+        } catch {
+            $result.Result = "FAILED"
+            $result.Error  = $_.Exception.Message
+            Write-Log "[$($rs.Name)] Rule set FAILED: $($_.Exception.Message)" "ERROR"
+            Write-Log "[$($rs.Name)] Failed at line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" "VERBOSE"
+        }
+    }
+
+    # --- SUMMARY BLOCK ---
+    $failed  = @($results | Where-Object { $_.Result -ne "OK" })
+    $elapsed = [int]((Get-Date) - $scriptStart).TotalSeconds
+    Write-Log "============================================================"
+    Write-Log " Summary: $($results.Count) rule set(s), $($results.Count - $failed.Count) OK, $($failed.Count) failed. Run time: $elapsed second(s)."
+    foreach ($r in $results) {
+        $line = " Rule set '$($r.Name)': cluster=$($r.Cluster); hosts=$($r.Hosts); VMs added=$($r.Added), already in group=$($r.AlreadyInGroup), skipped=$($r.Skipped); result=$($r.Result)"
+        if ($r.Result -eq "OK") {
+            Write-Log $line
         } else {
-            Write-Log "VM '$name' NOT found - it will not be added to the group." "WARN"
+            Write-Log "$line; error=$($r.Error)" "ERROR"
         }
     }
-    Write-Log "VMs resolved: $($foundVms.Count) of $($vmNames.Count) requested."
-
-    # --- STEP 1: HOST DRS GROUP (CREATED OR UPDATED) ---
-    Write-Log "Checking for existing host group '$hostGroupName'..." "VERBOSE"
-    $hostGroup = Get-DrsClusterGroup -Cluster $cluster -Name $hostGroupName -ErrorAction SilentlyContinue
-    if ($hostGroup) {
-        # Member holds host objects, not Id strings, so collect their Ids first.
-        # Comparing a host object to an Id string never matches.
-        $existingHostIds = @($hostGroup.Member | ForEach-Object { $_.Id })
-        Write-Log "Host group '$hostGroupName' already exists (members: $($existingHostIds.Count))." "VERBOSE"
-        # Idempotent add: only pass hosts that are not already members so a re-run
-        # does not re-add an existing member. That hardens against version-dependent
-        # behavior where re-adding an existing member can error on some PowerCLI or
-        # vCenter builds.
-        $hostsToAdd = @($vmhosts | Where-Object { $existingHostIds -notcontains $_.Id })
-        if ($hostsToAdd.Count -gt 0) {
-            Set-DrsClusterGroup -DrsClusterGroup $hostGroup -VMHost $hostsToAdd -Add -Confirm:$false | Out-Null
-            Write-Log "Host(s) added to existing group '$hostGroupName': $($hostsToAdd.Name -join ', ')"
-        } else {
-            Write-Log "All configured host(s) already members of '$hostGroupName'; nothing to add."
-        }
-    } else {
-        Write-Log "Creating host group '$hostGroupName' with host(s): $($vmhosts.Name -join ', ')."
-        New-DrsClusterGroup -Cluster $cluster -Name $hostGroupName -VMHost $vmhosts | Out-Null
-        Write-Log "Host group '$hostGroupName' created." "VERBOSE"
-    }
-
-    # --- STEP 2: VM DRS GROUP (CREATED EVEN IF NO VMS ARE PRESENT) ---
-    Write-Log "Checking for existing VM group '$vmGroupName'..." "VERBOSE"
-    $vmGroup = Get-DrsClusterGroup -Cluster $cluster -Name $vmGroupName -ErrorAction SilentlyContinue
-    if ($vmGroup) {
-        # Member holds VM objects, not Id strings, so collect their Ids first.
-        $existingVmIds = @($vmGroup.Member | ForEach-Object { $_.Id })
-        Write-Log "VM group '$vmGroupName' already exists (members: $($existingVmIds.Count))."
-        if ($foundVms.Count -gt 0) {
-            # Idempotent add: only consider VMs that are not already members.
-            $vmsToAdd = @($foundVms | Where-Object { $existingVmIds -notcontains $_.Id })
-            if ($vmsToAdd.Count -eq 0) {
-                Write-Log "All resolved VM(s) already members of '$vmGroupName'; nothing to add." "VERBOSE"
-            } elseif ($existingVmIds.Count -eq 0) {
-                # The group exists but is EMPTY (created earlier with no VMs).
-                # Set-DrsClusterGroup -Add cannot populate an empty group before
-                # PowerCLI 12.1.0, so populate it through the raw vSphere API
-                # instead. Correct on all PowerCLI versions (precautionary here,
-                # since the appliance runs 13.3.0).
-                Write-Log "VM group '$vmGroupName' is empty; populating it via the vSphere API with $($vmsToAdd.Count) VM(s)."
-                $moRefs = @($vmsToAdd | ForEach-Object { $_.ExtensionData.MoRef })
-                $spec = New-ClusterVmGroupSpec -Name $vmGroupName -Operation "edit" -VmMoRefs $moRefs
-                $clusterView = Get-View -Id $cluster.Id
-                Invoke-ClusterReconfigAndWait -ClusterView $clusterView -Spec $spec -Description "Populate empty VM group '$vmGroupName'"
-                Write-Log "VM(s) added to group '$vmGroupName': $($vmsToAdd.Name -join ', ')" "VERBOSE"
-            } else {
-                # Group already has at least one member: Set-DrsClusterGroup -Add
-                # is safe here on all supported versions.
-                Write-Log "Adding $($vmsToAdd.Count) VM(s) to existing VM group."
-                Set-DrsClusterGroup -DrsClusterGroup $vmGroup -VM $vmsToAdd -Add -Confirm:$false | Out-Null
-                Write-Log "VM(s) added to group '$vmGroupName': $($vmsToAdd.Name -join ', ')" "VERBOSE"
-            }
-        }
-    } else {
-        if ($foundVms.Count -gt 0) {
-            Write-Log "Creating VM group '$vmGroupName' with $($foundVms.Count) VM(s)."
-            New-DrsClusterGroup -Cluster $cluster -Name $vmGroupName -VM $foundVms | Out-Null
-            Write-Log "VM group '$vmGroupName' created with: $($foundVms.Name -join ', ')" "VERBOSE"
-        } else {
-            # New-DrsClusterGroup requires at least one VM, so when none of the
-            # target VMs exist yet we create an empty group via the vSphere API
-            # directly. The rule is still built so it applies once VMs appear.
-            Write-Log "Creating empty VM group '$vmGroupName' (no target VMs present yet)."
-            Write-Log "Building ClusterConfigSpecEx with empty ClusterVmGroup via vSphere API..." "VERBOSE"
-            $spec = New-ClusterVmGroupSpec -Name $vmGroupName -Operation "add"
-            Write-Log "Retrieving cluster view (MoRef: $($cluster.Id))..." "VERBOSE"
-            $clusterView = Get-View -Id $cluster.Id
-            Write-Log "Calling ReconfigureComputeResource_Task and waiting for it to commit..." "VERBOSE"
-            Invoke-ClusterReconfigAndWait -ClusterView $clusterView -Spec $spec -Description "Create empty VM group '$vmGroupName'"
-            # Refresh the reference now that the group exists.
-            $vmGroup = Get-DrsClusterGroup -Cluster $cluster -Name $vmGroupName -ErrorAction SilentlyContinue
-            if (-not $vmGroup) {
-                throw "Empty VM group '$vmGroupName' was reported created but could not be read back."
-            }
-            Write-Log "Empty VM group '$vmGroupName' created." "VERBOSE"
-        }
-    }
-
-    # --- STEP 3: VM-TO-HOST AFFINITY RULE (CREATED IF MISSING) ---
-    # Type "MustRunOn" makes this a required rule: the VMs are confined to the
-    # host group and cannot run elsewhere. For a preferential rule that still
-    # allows other hosts, change -Type to ShouldRunOn.
-    Write-Log "Checking for existing rule '$ruleName'..." "VERBOSE"
-    $rule = Get-DrsVMHostRule -Cluster $cluster -Name $ruleName -ErrorAction SilentlyContinue
-    if ($rule) {
-        Write-Log "Rule '$ruleName' already exists, leaving it in place."
-        # Leaving an existing rule untouched is correct: it binds the VM and host
-        # groups BY NAME, and this script maintains those same-named groups, so
-        # membership changes flow through automatically. The rule is NOT
-        # auto-reconciled, but drift from the intended state is logged as a WARN so
-        # manual changes are visible.
-        if (-not $rule.Enabled) {
-            Write-Log "Existing rule '$ruleName' is DISABLED; it will not enforce placement until re-enabled." "WARN"
-        }
-        # Get-DrsVMHostRule returns VMGroup and VMHostGroup objects and a Type value.
-        # It has no VMGroupName, AffineHostGroupName, or Mandatory property.
-        if ($rule.VMGroup -and $rule.VMGroup.Name -ne $vmGroupName) {
-            Write-Log "Existing rule '$ruleName' references VM group '$($rule.VMGroup.Name)', not '$vmGroupName'." "WARN"
-        }
-        if ($rule.VMHostGroup -and $rule.VMHostGroup.Name -ne $hostGroupName) {
-            Write-Log "Existing rule '$ruleName' references host group '$($rule.VMHostGroup.Name)', not '$hostGroupName'." "WARN"
-        }
-        if ($rule.Type -and "$($rule.Type)" -ne 'MustRunOn') {
-            Write-Log "Existing rule '$ruleName' is preferential (ShouldRunOn), not required (MustRunOn)." "WARN"
-        }
-    } else {
-        Write-Log "Creating VM-to-Host rule '$ruleName' (must run on host group)."
-        New-DrsVMHostRule -Cluster $cluster -Name $ruleName `
-            -VMGroup $vmGroupName -VMHostGroup $hostGroupName `
-            -Type MustRunOn | Out-Null
-        Write-Log "Rule '$ruleName' created (Type: MustRunOn)." "VERBOSE"
-    }
-
-    Write-Log ""
-    if ($foundVms.Count -gt 0) {
-        Write-Log "Affinity rule configured: $($foundVms.Name -join ', ') must run on host(s): $($vmhosts.Name -join ', ')."
-    } else {
-        Write-Log "Host group and rule in place; no target VM(s) resolved this run, so '$vmGroupName' is unchanged."
-    }
+    Write-Log "============================================================"
 
     Write-Log "Disconnecting from vCenter '$strVCenterIP'..." "VERBOSE"
     # Best-effort: a cleanup failure here must not divert a successful run into the
     # catch block, which would otherwise report failure to Zerto.
     Disconnect-VIServer -Server $strVCenterIP -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+
+    # If any rule set failed, raise one summary error so the catch block below
+    # and its force evaluation decide the exit code, exactly as for any other
+    # error.
+    if ($failed.Count -gt 0) {
+        throw "$($failed.Count) of $($results.Count) rule set(s) failed: $($failed.Name -join ', '). See the rule set ERROR lines and the summary above."
+    }
+
     Write-Log " Completed: $(Get-Date)"
     # Success: report exit code 0 to Zerto.
     exit 0
