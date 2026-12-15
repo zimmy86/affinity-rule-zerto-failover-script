@@ -220,7 +220,9 @@ script raises one summary error.
 
 On error, behavior is governed by `$ForceContinueOnError` combined with Zerto's
 `$env:ZertoForce`: if **either** indicates force, the script logs the error but exits
-`0` so the recovery operation continues.
+`0` so the recovery operation continues. The force evaluation also runs for errors
+before or during the vCenter connection (for example a wrong password). After an
+error, the last log lines show the force evaluation and `Exiting 0.` or `Exiting 1.`
 
 ## Logging
 
@@ -269,7 +271,8 @@ fail the rule set.
   rule set as failed. This changes 1.1 behavior.
 - **F8**: Fixed the idempotent add from 1.1 F1. **It did not work in 1.1**: it compared
   group members (objects) to Id strings, which never match, so every re-run passed all
-  hosts and VMs to `-Add` again. It now compares Id strings on both sides.
+  hosts and VMs to `-Add` again. It now compares Id strings on both sides. A group that
+  reports no members now counts as empty, so the 1.1 F2 empty-group path runs.
 - **F9**: Fixed the drift checks from 1.1 F5. **Three of the four checks did not work in
   1.1**: they read properties that `Get-DrsVMHostRule` does not return, so the wrong
   VM group, wrong host group, and wrong rule type warnings could never appear. Only the
@@ -282,6 +285,15 @@ fail the rule set.
 - **F13**: The "Output directory" verbose line now logs `$env:ZertoOutputDir` (it was
   blank in 1.1). `Set-PowerCLIConfiguration` now sets `-DefaultVIServerMode Single` so
   the "multiple default servers" prompt cannot hang a run.
+- **F14**: Fixed the exit code after an error. **This did not work in 1.1 for any error
+  before or during the vCenter connection** (no matching site, a PowerCLI import
+  failure, or a failed connect such as a wrong password). The catch block's cleanup
+  `Disconnect-VIServer` threw a new error when no session was open, so the script ended
+  before the force evaluation: the force settings were ignored, `Exiting 1.` was never
+  logged, and Zerto could see success. In 1.2 the same problem would also have hit
+  every config check failure and every run with a failed rule set. The cleanup line,
+  and the success-path disconnect from 1.1 F3, are now wrapped in try/catch. The force
+  logic is unchanged.
 
 **1.1**
 - **F1**: Idempotent group membership adds: only members not already in a group are

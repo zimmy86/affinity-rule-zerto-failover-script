@@ -146,6 +146,21 @@
 #       $env:ZertoOutputDir. Set-PowerCLIConfiguration now also sets
 #       -DefaultVIServerMode Single so the "multiple default servers" prompt
 #       can never hang a non-interactive run.
+#   F14 Fixed the exit code after an error. The catch block's cleanup
+#       Disconnect-VIServer threw a new error when no vCenter session was open,
+#       because -ErrorAction SilentlyContinue does not stop that error. The
+#       script then ended inside the catch block before the force evaluation:
+#       the force settings were ignored, "Exiting 1" was never logged, and Zerto
+#       could see success (exit code 0 in local tests). 1.1 had this problem for
+#       any error before or during the connection, for example no matching
+#       site, a PowerCLI import failure, or a failed Connect-VIServer such as a
+#       wrong password. In 1.2 it would also have hit every config check
+#       failure and every run with a failed rule set, because the success-path
+#       disconnect closes the session before the summary error. The cleanup
+#       line is now wrapped in try/catch (best-effort, like 1.1 F3). The
+#       success-path disconnect (1.1 F3) throws the same error if its session
+#       is not found, so it gets the same wrapper. The force logic and the
+#       guarded log write are unchanged.
 # 1.1
 #   F1  Host and VM group membership adds are now idempotent: only members not
 #       already in the group are passed to -Add. This hardens re-runs against
@@ -962,8 +977,11 @@ try {
 
     Write-Log "Disconnecting from vCenter '$strVCenterIP'..." "VERBOSE"
     # Best-effort: a cleanup failure here must not divert a successful run into the
-    # catch block, which would otherwise report failure to Zerto.
-    Disconnect-VIServer -Server $strVCenterIP -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+    # catch block, which would otherwise report failure to Zerto. The try/catch is
+    # needed because -ErrorAction SilentlyContinue does not stop every error: if
+    # the session is not found, Disconnect-VIServer throws an error that would
+    # jump to the catch block and skip the summary error below.
+    try { Disconnect-VIServer -Server $strVCenterIP -Confirm:$false -ErrorAction SilentlyContinue | Out-Null } catch { }
 
     # If any rule set failed, raise one summary error so the catch block below
     # and its force evaluation decide the exit code, exactly as for any other
@@ -994,8 +1012,12 @@ catch {
     try { $diag | Out-File -FilePath $OutputFile -Append -ErrorAction Stop } catch { }
     $diag | ForEach-Object { Write-Information $_ -InformationAction Continue }
 
-    # Best-effort cleanup of any open vCenter session.
-    Disconnect-VIServer -Server * -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+    # Best-effort cleanup of any open vCenter session. The try/catch is needed:
+    # with no open session (the error came before or during the connection, or
+    # the session was already closed), Disconnect-VIServer throws an error that
+    # -ErrorAction SilentlyContinue does not stop, and the force evaluation below
+    # would never run.
+    try { Disconnect-VIServer -Server * -Confirm:$false -ErrorAction SilentlyContinue | Out-Null } catch { }
 
     # FORCE EVALUATION - decide whether to fail the recovery. Two inputs combine:
     #   1. $ForceContinueOnError - the script-level setting in CONFIGURATION.
